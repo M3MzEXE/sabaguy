@@ -1,7 +1,7 @@
-//! Built-in headless browser on Chrome/Edge via headless_chrome.
+//! Built-in browser on Chrome/Edge via headless_chrome.
 //!
-//! One shared tab per app session; the agent can navigate, click, type,
-//! extract content, screenshot and download files into its thread workspace.
+//! Runs headless by default; the user can switch to a visible window and take
+//! control (CAPTCHAs, unsticking the agent). One shared tab per app session.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +18,8 @@ struct Session {
 #[derive(Default)]
 pub struct BrowserState {
     inner: Mutex<Option<Session>>,
+    /// Show the browser window so the user can take over.
+    headed: Mutex<bool>,
 }
 
 /// Find a Chromium-based browser. Edge ships with Windows, so it is the
@@ -36,14 +38,12 @@ pub fn find_browser_executable() -> Option<PathBuf> {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let p = PathBuf::from(local).join(r"Google\Chrome\Application\chrome.exe");
-        if p.is_file() {
-            return Some(p);
-        }
-        let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-            .join(r"Microsoft\Edge\Application\msedge.exe");
-        if p.is_file() {
-            return Some(p);
+        let base = PathBuf::from(local);
+        for rel in [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     None
@@ -54,11 +54,40 @@ impl BrowserState {
         Self::default()
     }
 
-    fn with_tab<T>(&self, f: impl FnOnce(&Tab) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    pub fn is_headed(&self) -> bool {
+        *self.headed.lock()
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.inner.lock().is_some()
+    }
+
+    pub fn set_headed(&self, headed: bool) {
+        *self.headed.lock() = headed;
+        // Relaunch on next use so the new mode applies.
+        *self.inner.lock() = None;
+    }
+
+    /// Run an action against the shared tab. A crashed or closed browser leaves
+    /// a dead CDP connection, so one automatic relaunch is attempted.
+    fn with_tab<T>(&self, f: impl Fn(&Tab) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        match self.with_tab_once(&f) {
+            Ok(value) => Ok(value),
+            Err(first) => {
+                *self.inner.lock() = None;
+                self.with_tab_once(&f)
+                    .map_err(|second| anyhow::anyhow!("{first} (after relaunch: {second})"))
+            }
+        }
+    }
+
+    fn with_tab_once<T>(&self, f: &impl Fn(&Tab) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let mut guard = self.inner.lock();
         if guard.is_none() {
+            let headed = *self.headed.lock();
             let mut builder = LaunchOptions::default_builder();
-            builder.headless(true);
+            builder.headless(!headed);
+            builder.window_size(Some((1280, 860)));
             if let Some(path) = find_browser_executable() {
                 builder.path(Some(path));
             }
@@ -66,7 +95,7 @@ impl BrowserState {
                 .build()
                 .map_err(|e| anyhow::anyhow!("browser launch options failed: {e}"))?;
             let browser = Browser::new(options).map_err(|e| {
-                anyhow::anyhow!("could not launch a headless browser (install Chrome or Edge): {e}")
+                anyhow::anyhow!("could not launch a browser (install Chrome or Edge): {e}")
             })?;
             let tab = browser
                 .new_tab()
@@ -130,6 +159,10 @@ impl BrowserState {
             .map_err(|e| anyhow::anyhow!("screenshot failed: {e}"))
         })
     }
+
+    pub fn url(&self) -> Option<String> {
+        self.with_tab(|tab| Ok(tab.get_url().to_string())).ok()
+    }
 }
 
 fn ok_page(tab: &Tab) -> anyhow::Result<(String, String, String)> {
@@ -138,14 +171,19 @@ fn ok_page(tab: &Tab) -> anyhow::Result<(String, String, String)> {
     let html = tab
         .get_content()
         .map_err(|e| anyhow::anyhow!("could not read page content: {e}"))?;
-    let base = url::Url::parse(&url).unwrap_or_else(|_| url::Url::parse("https://example.com").expect("static url"));
+    let base = url::Url::parse(&url)
+        .unwrap_or_else(|_| url::Url::parse("https://example.com").expect("static url"));
     let page = crate::web::scrape::extract(&html, &base, &url, 200, false);
     let markdown = if page.markdown.is_empty() { page.text } else { page.markdown };
     Ok((title, markdown, url))
 }
 
 /// Download a URL straight to the thread workspace.
-pub async fn download(client: &reqwest::Client, url: &str, dir: &std::path::Path) -> anyhow::Result<String> {
+pub async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    dir: &std::path::Path,
+) -> anyhow::Result<String> {
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("download returned HTTP {}", resp.status());

@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-const VERSION = "2.0.0";
+const VERSION = "2.2.0";
 const KEY = "sabaguy.seenVersion";
 
 const HIGHLIGHTS: { title: string; body: string; tag: string }[] = [
@@ -34,7 +34,7 @@ export function WhatsNew() {
     <div className="permission-backdrop">
       <div className="onboarding-card" style={{ maxWidth: 640 }}>
         <div className="brand-sub" style={{ marginBottom: 8 }}>what's new</div>
-        <h1 style={{ fontSize: 26, marginBottom: 4 }}>Sabaguy 2.0</h1>
+        <h1 style={{ fontSize: 26, marginBottom: 4 }}>Sabaguy 2.2</h1>
         <p style={{ color: "var(--ink-soft)", marginTop: 0 }}>
           The deep-work update: a real browser, sub-agents, project workspaces, and a quieter
           harness that only plans when it needs to.

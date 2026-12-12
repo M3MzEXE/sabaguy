@@ -146,6 +146,7 @@ async fn handle_due(state: &Arc<AppState>, task: ScheduledTask, cfg: &ProactiveC
         regenerate: false,
         thinking: None,
         force_plan: false,
+        audio: Vec::new(),
     };
     if let Err(e) = state.orchestrator.run_turn(state.clone(), request).await {
         eprintln!("scheduler: task '{}' failed: {e}", task.title);

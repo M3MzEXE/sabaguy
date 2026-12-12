@@ -45,6 +45,8 @@ pub struct AppState {
     pub data_dir: std::path::PathBuf,
     /// Timestamps of recent autonomous turns, for the hourly budget.
     pub auto_runs: parking_lot::Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
+    /// The user can pause the agent to take control of the browser or terminal.
+    pub agent_paused: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -140,6 +142,11 @@ pub fn run() {
             commands::computer_screenshot,
             commands::computer_perform,
             commands::computer_respond,
+            commands::browser_peek,
+            commands::browser_headed,
+            commands::set_browser_headed,
+            commands::set_paused,
+            commands::is_paused,
             commands::computer_abort,
             commands::check_for_updates,
             commands::install_update,

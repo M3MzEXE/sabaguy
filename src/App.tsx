@@ -54,6 +54,11 @@ export default function App() {
   const [renameText, setRenameText] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [stats, setStats] = useState<{ tokensPerSec: number; model: string } | null>(null);
+  const [terminalLine, setTerminalLine] = useState<string | null>(null);
+  const [browserThumb, setBrowserThumb] = useState<string | null>(null);
+  const [browserActive, setBrowserActive] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [headed, setHeaded] = useState(false);
   const activeRef = useRef<string>("");
 
   activeRef.current = conversationId;
@@ -139,6 +144,7 @@ export default function App() {
           break;
         case "tool": {
           const name = String(e.data.name ?? "");
+          if (name.startsWith("browser_")) setBrowserActive(true);
           const phase = String(e.data.phase ?? "");
           const detail = (e.data.detail as Record<string, unknown>) ?? {};
           setToolActivity((prev) => [...prev, { name, phase, detail, at: Date.now() }]);
@@ -157,6 +163,9 @@ export default function App() {
           });
           break;
         }
+        case "computer":
+          setTerminalLine(String(e.data.line ?? ""));
+          break;
         case "permission":
           setPermission(e.data.request as PermissionRequest);
           break;
@@ -176,10 +185,34 @@ export default function App() {
 
   useHarnessEvents(handleEvent);
 
+  useEffect(() => {
+    if (!browserActive || !panelOpen) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const thumb = await api.browserPeek();
+        if (!cancelled) setBrowserThumb(thumb);
+      } catch {
+        /* browser not running */
+      }
+    };
+    tick();
+    const id = setInterval(tick, 7000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [browserActive, panelOpen]);
+
+  useEffect(() => {
+    api.browserHeaded().then(setHeaded).catch(() => {});
+  }, []);
+
   const send = async (
     text: string,
     model: string | null,
     images: string[],
+    audio: string[],
     thinking: string | null,
     forcePlan: boolean
   ) => {
@@ -203,7 +236,7 @@ export default function App() {
     setRunning(true);
     setRunState("running");
     try {
-      await api.sendMessage({ conversation: conv, text, model, images, thinking, forcePlan });
+      await api.sendMessage({ conversation: conv, text, model, images, audio, thinking, forcePlan });
     } catch (e) {
       setRunning(false);
       setRunState("error");
@@ -407,7 +440,7 @@ export default function App() {
           ))}
         </div>
         <div className="sidebar-foot">
-          <span>ctrl+n new · ctrl+\ panel · v2.0</span>
+          <span>ctrl+n new · ctrl+\ panel · v2.2</span>
         </div>
       </aside>
 
@@ -467,10 +500,24 @@ export default function App() {
         steps={steps}
         tools={toolActivity}
         permission={permission}
-        runState={runState}
-        model={model}
-        onRespond={respondPermission}
-        onAbort={abort}
+          runState={runState}
+          model={model}
+          browserThumb={browserThumb}
+          terminalLine={terminalLine}
+          paused={paused}
+          headed={headed}
+          onTogglePause={async () => {
+            const next = !paused;
+            await api.setPaused(next);
+            setPaused(next);
+          }}
+          onToggleHeaded={async () => {
+            const next = !headed;
+            await api.setBrowserHeaded(next);
+            setHeaded(next);
+          }}
+          onRespond={respondPermission}
+          onAbort={abort}
       />
 
       {toast && <div className="toast">{toast}</div>}

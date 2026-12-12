@@ -19,7 +19,14 @@ interface Props {
   stats: TurnStats | null;
   draft?: string;
   onDraftConsumed?: () => void;
-  onSend: (text: string, model: string | null, images: string[], thinking: string | null, forcePlan: boolean) => void;
+  onSend: (
+    text: string,
+    model: string | null,
+    images: string[],
+    audio: string[],
+    thinking: string | null,
+    forcePlan: boolean
+  ) => void;
   onCancel: () => void;
   onRegenerate: (model: string | null) => void;
   onEditMessage: (message: Message, text: string) => void;
@@ -53,6 +60,77 @@ const TEXT_EXTENSIONS = [
   ".txt", ".md", ".json", ".toml", ".yaml", ".yml", ".rs", ".ts", ".tsx", ".js", ".jsx",
   ".py", ".html", ".css", ".sql", ".ps1", ".sh", ".xml", ".csv", ".log", ".cfg", ".ini",
 ];
+
+/// Pull a handful of frames out of a video so vision models can see it.
+function extractVideoFrames(file: File): Promise<string[]> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.src = url;
+    video.muted = true;
+    const frames: string[] = [];
+    video.onloadedmetadata = () => {
+      const canvas = document.createElement("canvas");
+      const times = [0.1, 0.3, 0.5, 0.7, 0.9].map((f) => video.duration * f);
+      let i = 0;
+      video.onseeked = () => {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d")?.drawImage(video, 0, 0);
+        if (canvas.width > 0) frames.push(canvas.toDataURL("image/jpeg", 0.82));
+        i += 1;
+        if (i < times.length) video.currentTime = times[i];
+        else {
+          URL.revokeObjectURL(url);
+          resolve(frames);
+        }
+      };
+      video.currentTime = times[0];
+    };
+    video.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve([]);
+    };
+  });
+}
+
+/// Re-encode recorded audio as 16-bit WAV so audio models accept it.
+async function encodeWav(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const ctx = new AudioContext();
+  const decoded = await ctx.decodeAudioData(buf);
+  const pcm = decoded.getChannelData(0);
+  const rate = decoded.sampleRate;
+  const view = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const write = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  write(0, "RIFF");
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  write(8, "WAVE");
+  write(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  write(36, "data");
+  view.setUint32(40, pcm.length * 2, true);
+  let off = 44;
+  for (let i = 0; i < pcm.length; i++) {
+    const s = Math.max(-1, Math.min(1, pcm[i]));
+    view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    off += 2;
+  }
+  const bytes = new Uint8Array(view.buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
+  return "data:audio/wav;base64," + btoa(bin);
+}
 
 function ToolCard({
   name,
@@ -106,6 +184,11 @@ export function ChatView({
   const [text, setText] = useState("");
   const [images, setImages] = useState<string[]>([]);
   const [files, setFiles] = useState<{ name: string; content: string }[]>([]);
+  const [audio, setAudio] = useState<string[]>([]);
+  const [recording, setRecording] = useState(false);
+  const [speak, setSpeak] = useState(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const spokenRef = useRef<number>(0);
   const [model, setModel] = useState<string>("");
   const [thinking, setThinking] = useState<string>("default");
   const [models, setModels] = useState<string[]>([]);
@@ -148,6 +231,19 @@ export function ChatView({
     };
   }, []);
 
+  useEffect(() => {
+    if (!speak) return;
+    const last = [...messages].reverse().find((m) => m.role === "assistant");
+    if (last && last.id > spokenRef.current) {
+      spokenRef.current = last.id;
+      const clean = last.content
+        .replace(/```[\s\S]*?```/g, " code block ")
+        .replace(/[#*`>_\[\]()]/g, " ")
+        .slice(0, 600);
+      if (window.speechSynthesis) window.speechSynthesis.speak(new SpeechSynthesisUtterance(clean));
+    }
+  }, [messages, speak]);
+
   const artifacts = extractArtifacts(messages);
   const hasMessages = messages.length > 0 || live.length > 0;
   const lastAssistantId = [...messages].reverse().find((m) => m.role === "assistant")?.id;
@@ -155,6 +251,30 @@ export function ChatView({
     text.startsWith("/") && !text.includes(" ")
       ? COMMANDS.filter((c) => c.cmd.startsWith(text.toLowerCase()))
       : [];
+
+  const toggleRecording = async () => {
+    if (recording) {
+      recorderRef.current?.stop();
+      setRecording(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => chunks.push(e.data);
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const wav = await encodeWav(new Blob(chunks));
+        setAudio((prev) => [...prev, wav]);
+      };
+      recorder.start();
+      recorderRef.current = recorder;
+      setRecording(true);
+    } catch (e) {
+      console.error("microphone unavailable", e);
+    }
+  };
 
   const submit = (forcePlan = false) => {
     let outgoing = text.trim();
@@ -210,12 +330,14 @@ export function ChatView({
       outgoing + fileText,
       model || null,
       images,
+      audio,
       thinking === "default" ? null : thinking,
       forcePlan
     );
     setText("");
     setImages([]);
     setFiles([]);
+    setAudio([]);
     if (taRef.current) taRef.current.style.height = "auto";
   };
 
@@ -226,6 +348,11 @@ export function ChatView({
       TEXT_EXTENSIONS.some((ext) => file.name.toLowerCase().endsWith(ext));
     if (file.type.startsWith("image/")) {
       reader.onload = () => setImages((prev) => [...prev, String(reader.result)]);
+      reader.readAsDataURL(file);
+    } else if (file.type.startsWith("video/")) {
+      extractVideoFrames(file).then((frames) => setImages((prev) => [...prev, ...frames]));
+    } else if (file.type.startsWith("audio/")) {
+      reader.onload = () => setAudio((prev) => [...prev, String(reader.result)]);
       reader.readAsDataURL(file);
     } else if (isText) {
       reader.onload = () =>
@@ -388,6 +515,18 @@ export function ChatView({
                       </button>
                     </div>
                   ))}
+                  {audio.map((_clip, i) => (
+                    <span key={`audio-${i}`} className="chip">
+                      voice note {i + 1}
+                      <button
+                        className="ghost"
+                        style={{ padding: "0 4px", marginLeft: 4 }}
+                        onClick={() => setAudio((prev) => prev.filter((_, j) => j !== i))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
                   {files.map((f, i) => (
                     <span key={`file-${i}`} className="chip">
                       {f.name}
@@ -437,15 +576,29 @@ export function ChatView({
                   ref={fileRef}
                   type="file"
                   hidden
-                  accept="image/*,text/*,.md,.json,.toml,.yaml,.yml,.rs,.ts,.tsx,.js,.jsx,.py,.html,.css,.sql,.ps1,.sh,.xml,.csv,.log,.ini,.cfg"
+                  accept="image/*,video/*,audio/*,text/*,.md,.json,.toml,.yaml,.yml,.rs,.ts,.tsx,.js,.jsx,.py,.html,.css,.sql,.ps1,.sh,.xml,.csv,.log,.ini,.cfg"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) onFile(f);
                     e.target.value = "";
                   }}
                 />
-                <button className="ghost" onClick={() => fileRef.current?.click()} title="Attach an image or text file">
+                <button className="ghost" onClick={() => fileRef.current?.click()} title="Attach an image, video, audio or text file">
                   attach
+                </button>
+                <button
+                  className={`ghost ${recording ? "danger" : ""}`}
+                  onClick={toggleRecording}
+                  title="Record a voice message (transcribed by an audio-capable model)"
+                >
+                  {recording ? "stop" : "mic"}
+                </button>
+                <button
+                  className={`ghost ${speak ? "active" : ""}`}
+                  onClick={() => setSpeak((v) => !v)}
+                  title="Speak assistant replies aloud"
+                >
+                  speak
                 </button>
                 <select
                   className="cat-select"

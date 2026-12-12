@@ -7,6 +7,12 @@ interface Props {
   permission: PermissionRequest | null;
   runState: string | null;
   model: string | null;
+  browserThumb: string | null;
+  terminalLine: string | null;
+  paused: boolean;
+  headed: boolean;
+  onTogglePause: () => void;
+  onToggleHeaded: () => void;
   onRespond: (approved: boolean) => void;
   onAbort: () => void;
 }
@@ -18,6 +24,12 @@ export function RightPanel({
   permission,
   runState,
   model,
+  browserThumb,
+  terminalLine,
+  paused,
+  headed,
+  onTogglePause,
+  onToggleHeaded,
   onRespond,
   onAbort,
 }: Props) {
@@ -72,6 +84,29 @@ export function RightPanel({
               </div>
             ))
           )}
+        </div>
+
+        <div className="panel-section">
+          <div className="panel-title">
+            <span>Computer</span>
+            <span className={`chip ${paused ? "danger" : "sage"}`}>{paused ? "paused" : "agent"}</span>
+          </div>
+          {browserThumb ? (
+            <img className="computer-thumb" src={browserThumb} alt="browser" />
+          ) : (
+            <div className="computer-line">browser idle</div>
+          )}
+          <div className="computer-line" style={{ marginTop: 6, borderLeftColor: "var(--clay)" }}>
+            {terminalLine ?? "terminal idle"}
+          </div>
+          <div className="computer-controls">
+            <button onClick={onTogglePause}>{paused ? "Resume agent" : "Pause agent"}</button>
+            <button onClick={onToggleHeaded}>{headed ? "Hide browser" : "Show browser"}</button>
+          </div>
+          <div className="field-help" style={{ marginTop: 6 }}>
+            Pause to take over the browser yourself (CAPTCHAs, getting unstuck). Every
+            terminal command asks for approval.
+          </div>
         </div>
 
         <div className="panel-section">

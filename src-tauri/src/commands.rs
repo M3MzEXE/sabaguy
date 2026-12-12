@@ -54,6 +54,7 @@ pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState
         mcp,
         data_dir: data_dir.to_path_buf(),
         auto_runs: parking_lot::Mutex::new(Vec::new()),
+        agent_paused: std::sync::atomic::AtomicBool::new(false),
     });
 
     crate::tools::register_all(&state.registry, state.clone());
@@ -501,6 +502,44 @@ pub fn computer_respond(state: S<'_>, id: String, approved: bool) -> bool {
 }
 
 #[tauri::command]
+pub fn set_paused(state: S<'_>, paused: bool) {
+    state
+        .agent_paused
+        .store(paused, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn is_paused(state: S<'_>) -> bool {
+    state.agent_paused.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tauri::command]
+pub fn browser_headed(state: S<'_>) -> bool {
+    state.browser.is_headed()
+}
+
+#[tauri::command]
+pub fn set_browser_headed(state: S<'_>, headed: bool) {
+    state.browser.set_headed(headed);
+}
+
+/// Latest browser screenshot for the Computer status panel.
+#[tauri::command]
+pub async fn browser_peek(state: S<'_>) -> Result<String, String> {
+    if !state.browser.has_session() {
+        return Err("browser is not running".into());
+    }
+    let browser = state.browser.clone();
+    let png = tokio::task::spawn_blocking(move || browser.screenshot())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
+#[tauri::command]
 pub fn computer_abort(state: S<'_>) {
     state.computer.abort();
 }
@@ -555,6 +594,7 @@ pub fn edit_message(state: S<'_>, conversation: String, message_id: i64, text: S
             regenerate: true,
             thinking: None,
             force_plan: false,
+            audio: Vec::new(),
         },
     );
     Ok(())
@@ -573,6 +613,7 @@ pub fn regenerate(state: S<'_>, conversation: String, model: Option<String>) -> 
             regenerate: true,
             thinking: None,
             force_plan: false,
+            audio: Vec::new(),
         },
     );
     Ok(())

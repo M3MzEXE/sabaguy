@@ -152,8 +152,8 @@ npm run tauri build
 This produces the app plus Windows installers:
 
 - `src-tauri/target/release/sabaguy.exe`
-- `src-tauri/target/release/bundle/nsis/Sabaguy_2.0.0_x64-setup.exe` (recommended installer)
-- `src-tauri/target/release/bundle/msi/Sabaguy_2.0.0_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/Sabaguy_2.2.0_x64-setup.exe` (recommended installer)
+- `src-tauri/target/release/bundle/msi/Sabaguy_2.2.0_x64_en-US.msi`
 
 The Settings screen is grouped into tabs (Models, Routing, Web, Agent, Computer, MCP, Paths)
 so every option is at most two clicks away.

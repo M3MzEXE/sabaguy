@@ -35,6 +35,9 @@ pub struct TurnRequest {
     /// Force a planning pass for this turn (`/plan`).
     #[serde(default)]
     pub force_plan: bool,
+    /// Audio data URLs (`data:audio/wav;base64,...`) for audio-capable models.
+    #[serde(default)]
+    pub audio: Vec<String>,
 }
 
 #[derive(Default)]
@@ -136,10 +139,12 @@ impl Orchestrator {
             .prepare_user_content(&state, &cfg, &req, &conversation, &run_id)
             .await;
         if !req.regenerate {
-            let attachments = if req.images.is_empty() {
+            let mut attachment_list: Vec<String> = req.images.clone();
+            attachment_list.extend(req.audio.clone());
+            let attachments = if attachment_list.is_empty() {
                 None
             } else {
-                Some(json!(req.images))
+                Some(json!(attachment_list))
             };
             state
                 .store
@@ -198,6 +203,14 @@ impl Orchestrator {
             if cancelled.load(Ordering::SeqCst) {
                 bus.run_state(&conversation, &run_id, "cancelled", json!({}));
                 return Ok(());
+            }
+            // The user may pause the agent to take over the browser or terminal.
+            while state.agent_paused.load(Ordering::SeqCst) {
+                if cancelled.load(Ordering::SeqCst) {
+                    bus.run_state(&conversation, &run_id, "cancelled", json!({}));
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
 
             if let Some(plan_step) = plan.steps.get(step_cursor) {
@@ -472,7 +485,7 @@ impl Orchestrator {
         run_id: &str,
     ) -> Value {
         let text = format!("{}\n\n{}", req.text, time_context());
-        if req.images.is_empty() {
+        if req.images.is_empty() && req.audio.is_empty() {
             return json!(text);
         }
         let has_vision = !Router::chain_for(cfg, ModelCategory::Vision).is_empty();
@@ -494,6 +507,14 @@ impl Orchestrator {
         parts.push(json!({ "type": "text", "text": text }));
         for img in &req.images {
             parts.push(json!({ "type": "image_url", "image_url": { "url": img } }));
+        }
+        for audio in &req.audio {
+            if let Some((format, data)) = parse_audio(audio) {
+                parts.push(json!({
+                    "type": "input_audio",
+                    "input_audio": { "data": data, "format": format }
+                }));
+            }
         }
         Value::Array(parts)
     }
@@ -583,6 +604,19 @@ fn should_plan(cfg: &AppConfig, force: bool) -> bool {
 
 /// Local date, time, weekday and timezone appended to every user message so
 /// the model always knows the current moment.
+/// Split an audio data URL into (format, base64 payload) for input_audio parts.
+fn parse_audio(data_url: &str) -> Option<(&'static str, &str)> {
+    let data = data_url.splitn(2, "base64,").nth(1)?;
+    let format = if data_url.contains("audio/wav") || data_url.contains("audio/wave") {
+        "wav"
+    } else if data_url.contains("audio/mp3") || data_url.contains("audio/mpeg") {
+        "mp3"
+    } else {
+        return None;
+    };
+    Some((format, data))
+}
+
 /// Rough token estimate used for compaction and speed reporting.
 pub fn estimate_tokens(text: &str) -> usize {
     (text.chars().count() / 4).max(1)

@@ -251,6 +251,7 @@ export const api = {
     text: string;
     category?: Category | null;
     images?: string[];
+    audio?: string[];
     model?: string | null;
     regenerate?: boolean;
     thinking?: string | null;
@@ -291,6 +292,11 @@ export const api = {
   setStartup: (autostart: boolean, mode: "window" | "tray") =>
     invoke<StartupState>("set_startup", { autostart, mode }),
   appVersion: () => invoke<string>("app_version"),
+  setPaused: (paused: boolean) => invoke<void>("set_paused", { paused }),
+  isPaused: () => invoke<boolean>("is_paused"),
+  browserPeek: () => invoke<string>("browser_peek"),
+  browserHeaded: () => invoke<boolean>("browser_headed"),
+  setBrowserHeaded: (headed: boolean) => invoke<void>("set_browser_headed", { headed }),
 
   listMemories: () => invoke<Memory[]>("list_memories"),
   addMemory: (text: string, tags?: string) => invoke<number>("add_memory", { text, tags }),

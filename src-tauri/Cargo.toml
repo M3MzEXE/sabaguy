@@ -1,6 +1,6 @@
 [package]
 name = "sabaguy"
-version = "2.0.0"
+version = "2.2.0"
 description = "A local-first personal agent runtime for Windows"
 authors = ["sabaguy"]
 license = "AGPL-3.0-only"

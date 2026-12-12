@@ -1782,3 +1782,52 @@ label {
   max-width: none;
   border-left: none;
 }
+/* ---------- 2.2: composer sizing + computer panel ---------- */
+.composer-bar {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.cat-select {
+  max-width: 170px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-bar > button {
+  flex: none;
+}
+
+.computer-thumb {
+  width: 100%;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-dim);
+  min-height: 60px;
+  object-fit: cover;
+}
+
+.computer-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  background: var(--paper-dim);
+  border-left: 2px solid var(--sage);
+  padding: 6px 8px;
+  word-break: break-all;
+  max-height: 84px;
+  overflow-y: auto;
+}
+
+.computer-controls {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.computer-controls button {
+  flex: 1;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}

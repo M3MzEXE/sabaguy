@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod terminal;
 pub mod computer;
 pub mod files;
 pub mod git;
@@ -22,6 +23,7 @@ pub fn register_all(registry: &ToolRegistry, state: Arc<crate::AppState>) {
     register_plan_tool(registry);
     register_browser_tools(registry, state.clone());
     register_subagent_tool(registry);
+    register_terminal_tool(registry, state.clone());
     register_computer_tools(registry, state);
 }
 
@@ -828,6 +830,69 @@ fn register_subagent_tool(registry: &ToolRegistry) {
                     .await
                     .map_err(ToolError::new)?;
                 Ok(json!({ "ok": true, "report": report }))
+            })
+        },
+    }));
+}
+fn register_terminal_tool(registry: &ToolRegistry, state: Arc<crate::AppState>) {
+    registry.register(Arc::new(AsyncTool {
+        name: "terminal_run".to_string(),
+        description: "Run a shell command in the thread workspace (cmd /C). Requires user approval unless the terminal action is allowlisted. Use it for builds, tests, git, and scripts.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "cwd": { "type": "string", "description": "Optional absolute directory; defaults to the thread workspace" },
+                "timeout_secs": { "type": "integer", "default": 120, "minimum": 5, "maximum": 600 }
+            },
+            "required": ["command"]
+        }),
+        func: move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
+            let state = state.clone();
+            let conversation = ctx.conversation.clone();
+            Box::pin(async move {
+                let command = args["command"].as_str().unwrap_or("").trim().to_string();
+                if command.is_empty() {
+                    return Err(ToolError::new("command is required"));
+                }
+                let timeout = args["timeout_secs"].as_u64().unwrap_or(120);
+                let root = crate::tools::files::workspace_root(&state.data_dir, &conversation);
+                let cwd = match args["cwd"].as_str() {
+                    Some(dir) if !dir.trim().is_empty() => std::path::PathBuf::from(dir),
+                    _ => root,
+                };
+                std::fs::create_dir_all(&cwd).map_err(|e| ToolError::new(e.to_string()))?;
+
+                let cfg = state.config.read().clone();
+                let preview = format!("$ {command}\n  in {}", cwd.display());
+                let approved = state
+                    .computer
+                    .authorize(
+                        &state.bus,
+                        &conversation,
+                        "terminal",
+                        &preview,
+                        cfg.computer.permission,
+                        &cfg.computer.allowlist,
+                    )
+                    .await;
+                if !approved {
+                    return Ok(json!({ "ok": false, "reason": "terminal command was not approved" }));
+                }
+                if state.computer.is_aborted() {
+                    return Ok(json!({ "ok": false, "reason": "aborted by user" }));
+                }
+
+                let result = crate::tools::terminal::run(&command, &cwd, timeout).await;
+                state.bus.emit(crate::events::HarnessEvent::new(
+                    "computer",
+                    json!({
+                        "kind": "terminal",
+                        "line": crate::tools::terminal::summary_line(&result),
+                        "command": command
+                    }),
+                ));
+                Ok(result)
             })
         },
     }));
