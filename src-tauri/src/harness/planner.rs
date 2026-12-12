@@ -58,10 +58,11 @@ impl Planner {
         cfg: &AppConfig,
         router: &Router,
         request: &str,
+        history: &str,
         tool_catalogue: &str,
     ) -> Plan {
         let user = format!(
-            "Request: {request}\n\nAvailable tools:\n{tool_catalogue}\n\nReturn the JSON plan."
+            "Conversation so far (oldest first, may be empty):\n{history}\n\nLatest request: {request}\n\nAvailable tools:\n{tool_catalogue}\n\nReturn the JSON plan for the latest request only."
         );
         let fallback = Plan::single(request);
 

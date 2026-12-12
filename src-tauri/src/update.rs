@@ -48,6 +48,74 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 pub async fn check(http: &reqwest::Client) -> Result<UpdateInfo, String> {
+    match check_nsis_folder(http).await {
+        Ok(info) => Ok(info),
+        Err(folder_error) => check_releases(http)
+            .await
+            .map_err(|release_error| format!("{folder_error} ({release_error})")),
+    }
+}
+
+/// The landing page links the installer inside the repo, so updates are read
+/// from the same place: the nsis bundle folder, version parsed from the filename.
+async fn check_nsis_folder(http: &reqwest::Client) -> Result<UpdateInfo, String> {
+    let url = format!(
+        "https://api.github.com/repos/{REPO}/contents/src-tauri/target/release/bundle/nsis"
+    );
+    let resp = http
+        .get(&url)
+        .header("User-Agent", "sabaguy-updater")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("could not reach GitHub: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("nsis folder returned HTTP {}", resp.status()));
+    }
+    let entries: Vec<Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("could not decode folder listing: {e}"))?;
+
+    let mut best: Option<(String, String, String)> = None; // version, name, url
+    for entry in entries {
+        let name = entry["name"].as_str().unwrap_or("");
+        let Some(version) = parse_installer_version(name) else { continue };
+        let url = entry["download_url"].as_str().unwrap_or("").to_string();
+        let better = match &best {
+            Some((v, _, _)) => is_newer(&version, v),
+            None => true,
+        };
+        if better {
+            best = Some((version, name.to_string(), url));
+        }
+    }
+    let (latest, name, url) = best.ok_or("no installer found in the nsis folder")?;
+    Ok(UpdateInfo {
+        current: CURRENT_VERSION.to_string(),
+        available: is_newer(&latest, CURRENT_VERSION),
+        latest,
+        notes: String::new(),
+        published_at: String::new(),
+        installer_url: if url.is_empty() { None } else { Some(url) },
+        installer_name: Some(name),
+        release_url: format!("https://github.com/{REPO}"),
+    })
+}
+
+/// `Sabaguy_1.2.0_x64-setup.exe` -> `1.2.0`
+pub fn parse_installer_version(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("Sabaguy_")?;
+    let version = rest.split('_').next()?;
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty()) {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+async fn check_releases(http: &reqwest::Client) -> Result<UpdateInfo, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let resp = http
         .get(&url)
@@ -129,6 +197,14 @@ pub async fn download_installer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_installer_versions() {
+        assert_eq!(parse_installer_version("Sabaguy_1.2.0_x64-setup.exe").as_deref(), Some("1.2.0"));
+        assert_eq!(parse_installer_version("Sabaguy_2.0.1_x64-setup.exe").as_deref(), Some("2.0.1"));
+        assert!(parse_installer_version("README.md").is_none());
+        assert!(parse_installer_version("Sabaguy_dev_x64-setup.exe").is_none());
+    }
 
     #[test]
     fn version_comparison() {

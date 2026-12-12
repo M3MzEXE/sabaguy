@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type McpServerStatus, type ToolSpec } from "../api";
-import { useAsync } from "../hooks";
+import { useAsync, useHarnessEvents } from "../hooks";
 import { Chip, Notice } from "./ui";
 
 export function ToolsView() {
@@ -8,6 +8,14 @@ export function ToolsView() {
   const mcp = useAsync(() => api.mcpList());
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // MCP servers connect at runtime; refresh as soon as the harness reports a change.
+  useHarnessEvents((e) => {
+    if (e.kind === "tools_changed") {
+      tools.reload();
+      mcp.reload();
+    }
+  });
 
   const connect = async (server: McpServerStatus) => {
     setBusy(server.name);

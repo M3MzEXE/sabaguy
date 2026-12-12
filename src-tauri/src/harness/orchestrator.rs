@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{AppConfig, ModelCategory};
-use crate::harness::planner::{Plan, StepStatus};
+use crate::harness::planner::{Plan, PlanStep, StepStatus};
 use crate::harness::registry::ToolContext;
 use crate::llm::{category_for_turn, router::Router};
 use crate::store::{MemoryStore, Message};
@@ -29,6 +29,12 @@ pub struct TurnRequest {
     /// Re-run the last user message without storing it again.
     #[serde(default)]
     pub regenerate: bool,
+    /// Thinking level: off / default / low / medium / max.
+    #[serde(default)]
+    pub thinking: Option<String>,
+    /// Force a planning pass for this turn (`/plan`).
+    #[serde(default)]
+    pub force_plan: bool,
 }
 
 #[derive(Default)]
@@ -106,11 +112,18 @@ impl Orchestrator {
         let category = category_for_turn(has_tools, !req.images.is_empty(), req.category);
         bus.run_state(&conversation, &run_id, "started", json!({ "category": category.as_str() }));
 
+        let workspace = crate::tools::files::workspace_root(&state.data_dir, &conversation);
+        if let Some(checkpoint) = crate::tools::git::checkpoint(&workspace).await {
+            bus.tool(&conversation, "checkpoint", "done", json!({ "result": checkpoint }));
+        }
+
         let tools = state.registry.specs();
-        let mut plan = if should_plan(&cfg, &req.text, has_tools, category) {
+        // Planning is decided by the model (make_plan tool) or the user (/plan).
+        let mut plan = if should_plan(&cfg, req.force_plan) {
+            let history_lines = recent_history_lines(&state, &conversation, 12);
             state
                 .planner
-                .plan(&cfg, &state.router, &req.text, &tool_catalogue(&tools))
+                .plan(&cfg, &state.router, &req.text, &history_lines, &tool_catalogue(&tools))
                 .await
         } else {
             Plan::single(&req.text)
@@ -123,13 +136,33 @@ impl Orchestrator {
             .prepare_user_content(&state, &cfg, &req, &conversation, &run_id)
             .await;
         if !req.regenerate {
+            let attachments = if req.images.is_empty() {
+                None
+            } else {
+                Some(json!(req.images))
+            };
             state
                 .store
-                .append_message(&conversation, "user", &req.text, None, None)
+                .append_message_full(
+                    &conversation,
+                    "user",
+                    &req.text,
+                    None,
+                    None,
+                    attachments.as_ref(),
+                )
                 .map_err(|e| e.to_string())?;
         }
 
         let mut messages: Vec<Value> = Vec::new();
+        if let Some((summary, upto_id)) = compact_history(&state, &cfg, &conversation).await {
+            messages.push(json!({
+                "role": "system",
+                "content": format!(
+                    "Summary of earlier conversation (messages up to #{upto_id}):\n{summary}"
+                ),
+            }));
+        }
         messages.push(json!({
             "role": "system",
             "content": self.system_prompt(&state, &cfg, &conversation, &req.text, &plan),
@@ -138,9 +171,14 @@ impl Orchestrator {
             .store
             .load_messages(&conversation)
             .map_err(|e| e.to_string())?;
-        let start = history.len().saturating_sub(cfg.agent.history_limit.max(2));
+        let summary_upto = summary_upto_id(&state, &conversation);
+        let relevant: Vec<&Message> = history
+            .iter()
+            .filter(|m| m.id > summary_upto)
+            .collect();
+        let start = relevant.len().saturating_sub(cfg.agent.history_limit.max(2));
         let last_id = history.last().map(|h| h.id).unwrap_or(0);
-        for m in &history[start..] {
+        for m in &relevant[start..] {
             if m.role == "user" && m.id == last_id && m.content == req.text {
                 messages.push(json!({ "role": "user", "content": user_content.clone() }));
             } else {
@@ -150,6 +188,11 @@ impl Orchestrator {
 
         let max_steps = cfg.agent.max_steps.max(1);
         let mut step_cursor = 0usize;
+        let reasoning = req
+            .thinking
+            .as_deref()
+            .and_then(crate::llm::reasoning_param);
+        let mut edited = false;
 
         for _step in 0..max_steps {
             if cancelled.load(Ordering::SeqCst) {
@@ -161,6 +204,7 @@ impl Orchestrator {
                 bus.step(&conversation, plan_step.index, &plan_step.title, "running");
             }
 
+            let started = std::time::Instant::now();
             let completion = {
                 let mut on_token = |delta: &str| {
                     if !cancelled.load(Ordering::SeqCst) {
@@ -175,7 +219,7 @@ impl Orchestrator {
                     .map(crate::llm::parse_model_ref);
                 state
                     .router
-                    .complete(&cfg, category, preferred, &messages, &tools, &mut on_token)
+                    .complete(&cfg, category, preferred, &messages, &tools, reasoning.clone(), &mut on_token)
                     .await
             };
 
@@ -197,11 +241,24 @@ impl Orchestrator {
                 if let Some(plan_step) = plan.steps.get(step_cursor) {
                     bus.step(&conversation, plan_step.index, &plan_step.title, "done");
                 }
+                let elapsed = started.elapsed().as_secs_f64();
+                let tokens = estimate_tokens(&text);
+                let tokens_per_sec = if elapsed > 0.0 {
+                    (tokens as f64 / elapsed * 10.0).round() / 10.0
+                } else {
+                    0.0
+                };
                 bus.run_state(
                     &conversation,
                     &run_id,
                     "finished",
-                    json!({ "model": model_ref.model, "provider": model_ref.provider.label() }),
+                    json!({
+                        "model": model_ref.model,
+                        "provider": model_ref.provider.label(),
+                        "tokensPerSec": tokens_per_sec,
+                        "tokens": tokens,
+                        "elapsedMs": (elapsed * 1000.0).round() as u64
+                    }),
                 );
                 return Ok(());
             }
@@ -253,11 +310,32 @@ impl Orchestrator {
                 }
                 bus.tool(&conversation, &tc.name, "start", json!({ "arguments": tc.arguments }));
                 let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+
+                // Planning is the model's call: it asks for a plan when it wants one.
+                if tc.name == "make_plan" {
+                    let (new_plan, content) = build_plan_from_tool(&req.text, &args);
+                    for step in &new_plan.steps {
+                        bus.step(&conversation, step.index, &step.title, "pending");
+                    }
+                    plan = new_plan;
+                    step_cursor = 0;
+                    bus.tool(&conversation, &tc.name, "done", json!({ "result": content }));
+                    messages.push(json!({ "role": "tool", "tool_call_id": tc.id, "content": content }));
+                    state
+                        .store
+                        .append_message(&conversation, "tool", &content, None, Some(&tc.id))
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+
                 let outcome = state.registry.invoke(&tc.name, args, &ctx).await;
                 let (content, ok) = match outcome {
                     Ok(value) => (value.to_string(), true),
                     Err(err) => (json!({ "ok": false, "error": err.message }).to_string(), false),
                 };
+                if ok && (tc.name == "fs_write" || tc.name == "fs_edit" || tc.name == "git_commit") {
+                    edited = true;
+                }
                 bus.tool(
                     &conversation,
                     &tc.name,
@@ -269,9 +347,17 @@ impl Orchestrator {
                     "tool_call_id": tc.id,
                     "content": content,
                 }));
+                // Keep the tool's identity so the thread can render it compactly later.
+                let tool_meta = json!({ "name": tc.name, "arguments": tc.arguments });
                 state
                     .store
-                    .append_message(&conversation, "tool", &content, None, Some(&tc.id))
+                    .append_message(
+                        &conversation,
+                        "tool",
+                        &content,
+                        Some(&tool_meta),
+                        Some(&tc.id),
+                    )
                     .map_err(|e| e.to_string())?;
             }
 
@@ -279,6 +365,36 @@ impl Orchestrator {
                 plan_step.status = StepStatus::Done;
                 bus.step(&conversation, plan_step.index, &plan_step.title, "done");
                 step_cursor += 1;
+            }
+
+            // Verify coding work when a command is configured: run it, feed the
+            // output back, and let the model fix failures before answering.
+            if edited && !cfg.agent.verify_command.trim().is_empty() {
+                let root = crate::tools::files::workspace_root(&state.data_dir, &conversation);
+                let output = run_verify(&cfg.agent.verify_command, &root).await;
+                bus.tool(&conversation, "verify", "done", json!({ "result": truncate(&output, 1200) }));
+                messages.push(json!({
+                    "role": "system",
+                    "content": format!(
+                        "Verify command `{}` output (fix failures before answering):\n{}",
+                        cfg.agent.verify_command,
+                        truncate(&output, 4000)
+                    ),
+                }));
+                edited = false;
+            }
+            // Anchor the model to the live goal after tools return, so old plan
+            // steps cannot drag the thread back to an abandoned objective.
+            if plan.steps.len() > 1 {
+                messages.push(json!({
+                    "role": "system",
+                    "content": format!(
+                        "Step {}/{} done. Current goal: {}. Use the tool results above; do not revisit completed steps.",
+                        step_cursor.min(plan.steps.len()),
+                        plan.steps.len(),
+                        plan.goal
+                    ),
+                }));
             }
         }
 
@@ -401,7 +517,7 @@ impl Orchestrator {
         let mut sink = |_d: &str| {};
         let result = state
             .router
-            .complete(cfg, ModelCategory::Vision, None, &messages, &[], &mut sink)
+            .complete(cfg, ModelCategory::Vision, None, &messages, &[], None, &mut sink)
             .await
             .map(|(c, _)| c.text)
             .map_err(|e| e.message);
@@ -459,35 +575,164 @@ fn tool_catalogue(tools: &[crate::llm::ToolSpec]) -> String {
         .join("\n")
 }
 
-/// Decide whether a request deserves an LLM planning pass. Planning costs a
-/// round-trip, so `Auto` only plans when the request looks multi-step and tools
-/// exist.
-fn should_plan(cfg: &AppConfig, text: &str, has_tools: bool, category: ModelCategory) -> bool {
-    use crate::config::PlanningMode;
-    match cfg.agent.planning {
-        PlanningMode::Always => true,
-        PlanningMode::Never => false,
-        PlanningMode::Auto => {
-            if !has_tools {
-                return false;
-            }
-            if category == ModelCategory::Agentic || text.chars().count() > 240 {
-                return true;
-            }
-            let lower = format!(" {} ", text.to_lowercase());
-            const SIGNALS: &[&str] = &[
-                " then ", " first ", " after that", " research", " find ", " download",
-                " summarize", " compare", " draft ", " and ", " each ", " list ", " step",
-            ];
-            SIGNALS.iter().any(|s| lower.contains(s))
-                || text.matches('?').count() > 1
-                || text.lines().filter(|l| !l.trim().is_empty()).count() > 2
-        }
-    }
+/// Decide whether a plan is requested for this turn. `Auto` means the model
+/// decides via the make_plan tool; `Always` plans up front; `/plan` forces it.
+fn should_plan(cfg: &AppConfig, force: bool) -> bool {
+    force || cfg.agent.planning == crate::config::PlanningMode::Always
 }
 
 /// Local date, time, weekday and timezone appended to every user message so
 /// the model always knows the current moment.
+/// Rough token estimate used for compaction and speed reporting.
+pub fn estimate_tokens(text: &str) -> usize {
+    (text.chars().count() / 4).max(1)
+}
+
+fn recent_history_lines(state: &AppState, conversation: &str, n: usize) -> String {
+    match state.store.load_messages(conversation) {
+        Ok(msgs) => msgs
+            .iter()
+            .rev()
+            .take(n)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| format!("{}: {}", m.role, truncate(&m.content, 400)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(_) => String::new(),
+    }
+}
+
+/// Turn a make_plan tool call into a live plan. The model already sees the
+/// whole thread, so it supplies the steps itself - no extra round trip.
+fn build_plan_from_tool(goal: &str, args: &Value) -> (Plan, String) {
+    let steps: Vec<PlanStep> = args["steps"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let title = s["title"].as_str()?.trim().to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    Some(PlanStep {
+                        index: i,
+                        title,
+                        detail: s["detail"].as_str().unwrap_or_default().to_string(),
+                        status: StepStatus::Pending,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return (
+            Plan::single(goal),
+            "No steps were provided; continuing without a plan.".to_string(),
+        );
+    }
+    let count = steps.len();
+    (
+        Plan { goal: goal.to_string(), steps },
+        format!("Plan recorded with {count} steps."),
+    )
+}
+
+fn summary_upto_id(state: &AppState, conversation: &str) -> i64 {
+    state
+        .store
+        .kv_get(&format!("summary_upto:{conversation}"))
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// When the history nears the model's context window, fold the oldest half
+/// into a running summary stored per conversation.
+async fn compact_history(
+    state: &AppState,
+    cfg: &AppConfig,
+    conversation: &str,
+) -> Option<(String, i64)> {
+    let history = state.store.load_messages(conversation).ok()?;
+    let upto = summary_upto_id(state, conversation);
+    let msgs: Vec<&Message> = history.iter().filter(|m| m.id > upto).collect();
+    if msgs.len() < 6 {
+        return None;
+    }
+    let model = cfg
+        .routing
+        .chat
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    let window = cfg
+        .routing
+        .context_window_for(&model)
+        .unwrap_or(cfg.agent.context_window_default);
+    let total: usize = msgs.iter().map(|m| estimate_tokens(&m.content)).sum();
+    if total + cfg.agent.compaction_reserve < window {
+        return None;
+    }
+
+    let cut = msgs.len() / 2;
+    let upto_id = msgs.get(cut.saturating_sub(1)).map(|m| m.id)?;
+    let transcript = msgs[..cut]
+        .iter()
+        .map(|m| format!("{}: {}", m.role, truncate(&m.content, 600)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let previous = state
+        .store
+        .kv_get(&format!("summary:{conversation}"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let prompt = format!(
+        "Earlier summary (may be empty):\n{previous}\n\nNew messages to fold in:\n{transcript}\n\n\
+         Write an updated compact summary. Keep goals, decisions, file paths, tool results and open questions. Max 300 words."
+    );
+    let summary = state
+        .router
+        .complete_simple(
+            cfg,
+            ModelCategory::Fast,
+            "You compress conversation history for an agent without losing task-critical detail.",
+            &prompt,
+        )
+        .await
+        .ok()?;
+    let _ = state.store.kv_set(&format!("summary:{conversation}"), &summary);
+    let _ = state
+        .store
+        .kv_set(&format!("summary_upto:{conversation}"), &upto_id.to_string());
+    Some((summary, upto_id))
+}
+
+async fn run_verify(command: &str, cwd: &std::path::Path) -> String {
+    let mut cmd = tokio::process::Command::new("cmd");
+    cmd.arg("/C")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    match cmd.output().await {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            if text.trim().is_empty() {
+                text = format!("(exit code {:?}, no output)", out.status.code());
+            }
+            text
+        }
+        Err(e) => format!("could not run verify command: {e}"),
+    }
+}
+
 pub fn time_context() -> String {
     let now = chrono::Local::now();
     let offset = now.offset().to_string();
@@ -507,8 +752,8 @@ You are the user's daily-life assistant: research, files, git, reminders, drafts
 ## How you work
 - Be direct and concise. Lead with the answer, then details if they matter.
 - Use tools whenever they help: web_search, web_fetch, fs_list, fs_read, fs_write, fs_edit, \
-git_status, git_diff, git_log, git_commit, remember, recall, run_skill, schedule_task, \
-computer_screenshot, computer_input.
+git_status, git_diff, git_log, git_commit, remember, recall, pin_memory, run_skill, schedule_task, \
+make_plan, computer_screenshot, computer_input.
 - Never invent tool output. If a tool fails, say what failed and try a reasonable alternative.
 - The current date, time and timezone are appended to every user message as a [Context: ...] line. \
 Use it for anything time-related; never guess the date.
@@ -535,8 +780,21 @@ Supported types:
 - graphic: {\"svg\": \"<svg ...>...</svg>\"}
 Emit at most two blocks per answer, each on its own lines. Never wrap them in another fence.
 
+## Planning and skills
+- Plan only when the task is genuinely multi-step: call make_plan with 2-5 concrete steps. \
+Simple questions, single lookups and single commands never need a plan.
+- Skills are optional shortcuts. Only invoke one when the user names it, uses /skill, or the \
+request exactly matches its description. Never load a skill just because it exists.
+
+## Images
+- When the user's message contains images you can see them. Never claim you cannot.
+
+## Coding
+- Work inside the thread's project folder. Read before you edit; prefer fs_edit for surgical changes.
+- When a verify command is configured, run the build/tests after editing and fix failures before answering.
+
 ## Artifacts
-Any fenced code block of 8+ lines becomes an artifact in the side panel. Always tag the language \
+Any fenced code block of 5+ lines becomes an artifact in the side panel. Always tag the language \
 (html, svg, ts, py, rs, sql, ...). For self-contained pages or components, write complete, runnable code.
 
 ## Scheduling
@@ -589,6 +847,7 @@ mod tests {
             tool_call_id: None,
             created_at: "now".into(),
             reactions: String::new(),
+            attachments: None,
         };
         let v = to_openai_message(&m);
         assert_eq!(v["role"], "assistant");
@@ -599,19 +858,6 @@ mod tests {
     #[test]
     fn truncate_is_char_safe() {
         assert_eq!(truncate("héllo", 3), "hél…");
-    }
-
-    #[test]
-    fn planning_is_selective() {
-        let mut cfg = AppConfig::default();
-        assert!(!should_plan(&cfg, "hi", true, ModelCategory::Chat));
-        assert!(should_plan(&cfg, "research this topic then draft an email", true, ModelCategory::Chat));
-        assert!(should_plan(&cfg, "hi", true, ModelCategory::Agentic));
-        assert!(!should_plan(&cfg, "research and then do it", false, ModelCategory::Chat));
-        cfg.agent.planning = crate::config::PlanningMode::Never;
-        assert!(!should_plan(&cfg, "research this topic then draft an email", true, ModelCategory::Agentic));
-        cfg.agent.planning = crate::config::PlanningMode::Always;
-        assert!(should_plan(&cfg, "hi", false, ModelCategory::Chat));
     }
 
     #[test]

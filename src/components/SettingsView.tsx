@@ -422,6 +422,65 @@ export function SettingsView() {
             />
             Describe images with a vision model when the main model cannot see them
           </label>
+          <Field
+            label="Context windows"
+            help="Tokens per model id, used for history compaction. Leave empty to use the default."
+          >
+            <div className="chain-editor">
+              {Object.entries(routing.context_windows ?? {}).map(([modelId, tokens]) => (
+                <div className="chain-row" key={modelId}>
+                  <input
+                    value={modelId}
+                    onChange={(e) => {
+                      const next = { ...(routing.context_windows ?? {}) };
+                      delete next[modelId];
+                      next[e.target.value] = tokens;
+                      setDraft({ ...draft, routing: { ...routing, context_windows: next } });
+                    }}
+                  />
+                  <input
+                    type="number"
+                    style={{ maxWidth: 120 }}
+                    value={tokens}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        routing: {
+                          ...routing,
+                          context_windows: {
+                            ...(routing.context_windows ?? {}),
+                            [modelId]: Number(e.target.value),
+                          },
+                        },
+                      })
+                    }
+                  />
+                  <button
+                    onClick={() => {
+                      const next = { ...(routing.context_windows ?? {}) };
+                      delete next[modelId];
+                      setDraft({ ...draft, routing: { ...routing, context_windows: next } });
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              onClick={() =>
+                setDraft({
+                  ...draft,
+                  routing: {
+                    ...routing,
+                    context_windows: { ...(routing.context_windows ?? {}), "": 32000 },
+                  },
+                })
+              }
+            >
+              + add model
+            </button>
+          </Field>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <button className="primary" onClick={() => save({ routing })}>
               Save routing
@@ -631,6 +690,18 @@ export function SettingsView() {
               </select>
             </Field>
           </div>
+          <Field
+            label="Verify command"
+            help="Run after coding edits to check the work (e.g. npm test or cargo test). Empty disables."
+          >
+            <input
+              value={draft.agent.verify_command}
+              placeholder="npm test"
+              onChange={(e) =>
+                setDraft({ ...draft, agent: { ...draft.agent, verify_command: e.target.value } })
+              }
+            />
+          </Field>
           <Field label="System prompt" help="Blank uses the built-in Sabaguy persona.">
             <textarea
               rows={4}

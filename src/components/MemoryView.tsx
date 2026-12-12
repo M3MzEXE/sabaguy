@@ -121,21 +121,36 @@ export function MemoryView() {
           {data?.map((m) => (
             <div key={m.id} className="subtle-row" style={{ padding: "10px 18px" }}>
               <div>
-                <div>{m.text}</div>
+                <div>
+                  {m.pinned && <span className="chip sage" style={{ marginRight: 6 }}>pinned</span>}
+                  {m.text}
+                </div>
                 <div className="mono faint" style={{ fontSize: 10 }}>
                   {m.tags ? `#${m.tags} · ` : ""}
                   {new Date(m.createdAt).toLocaleString()}
                 </div>
               </div>
-              <button
-                className="ghost danger"
-                onClick={async () => {
-                  await api.deleteMemory(m.id);
-                  reload();
-                }}
-              >
-                forget
-              </button>
+              <span style={{ display: "flex", gap: 4 }}>
+                <button
+                  className="ghost"
+                  title={m.pinned ? "Unpin" : "Always load this memory"}
+                  onClick={async () => {
+                    await api.pinMemory(m.id, !m.pinned);
+                    reload();
+                  }}
+                >
+                  {m.pinned ? "unpin" : "pin"}
+                </button>
+                <button
+                  className="ghost danger"
+                  onClick={async () => {
+                    await api.deleteMemory(m.id);
+                    reload();
+                  }}
+                >
+                  forget
+                </button>
+              </span>
             </div>
           ))}
         </div>

@@ -20,7 +20,7 @@ export function extractArtifacts(messages: Message[]): Artifact[] {
     for (const match of m.content.matchAll(FENCE)) {
       const language = (match[1] || "text").toLowerCase();
       const code = match[2];
-      if (code.split("\n").length < 8) continue;
+      if (code.split("\n").length < 5) continue;
       out.push({ id: `${m.id}-${index++}`, language, code, messageId: m.id });
     }
   }
@@ -95,7 +95,7 @@ export function ArtifactPanel({
   onClose,
 }: {
   artifacts: Artifact[];
-  onClose: () => void;
+  onClose?: () => void;
 }) {
   const [activeId, setActiveId] = useState<string | null>(artifacts[0]?.id ?? null);
   const active = artifacts.find((a) => a.id === activeId) ?? artifacts[0];
@@ -106,9 +106,11 @@ export function ArtifactPanel({
         <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em" }}>
           ARTIFACTS · {artifacts.length}
         </span>
-        <button className="ghost" onClick={onClose}>
-          ×
-        </button>
+        {onClose && (
+          <button className="ghost" onClick={onClose}>
+            ×
+          </button>
+        )}
       </div>
       <div className="artifact-list">
         {artifacts.map((a) => (
@@ -130,7 +132,7 @@ export function ArtifactPanel({
         <ArtifactPreview artifact={active} />
       ) : (
         <div className="faint" style={{ padding: 16, fontSize: 12 }}>
-          Code blocks of 8+ lines in this thread appear here.
+          Code blocks of 5+ lines in this thread appear here.
         </div>
       )}
     </aside>

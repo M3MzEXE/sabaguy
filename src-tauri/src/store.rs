@@ -15,6 +15,8 @@ pub struct Message {
     pub created_at: String,
     #[serde(default)]
     pub reactions: String,
+    #[serde(default)]
+    pub attachments: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,7 @@ pub struct Memory {
     pub text: String,
     pub tags: String,
     pub created_at: String,
+    pub pinned: bool,
 }
 
 pub struct MemoryStore {
@@ -78,6 +81,7 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_call_id TEXT,
     created_at TEXT NOT NULL,
     reactions TEXT NOT NULL DEFAULT '',
+    attachments TEXT,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
@@ -85,7 +89,8 @@ CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     text TEXT NOT NULL,
     tags TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS scheduled_tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -194,7 +199,7 @@ impl MemoryStore {
     pub fn load_messages(&self, conversation_id: &str) -> anyhow::Result<Vec<Message>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, created_at, reactions
+            "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, created_at, reactions, attachments
              FROM messages WHERE conversation_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![conversation_id], |r| {
@@ -208,6 +213,9 @@ impl MemoryStore {
                 tool_call_id: r.get(5)?,
                 created_at: r.get(6)?,
                 reactions: r.get(7)?,
+                attachments: r
+                    .get::<_, Option<String>>(8)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -216,7 +224,7 @@ impl MemoryStore {
     pub fn get_message(&self, id: i64) -> anyhow::Result<Option<Message>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, created_at, reactions
+            "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, created_at, reactions, attachments
              FROM messages WHERE id = ?1",
         )?;
         let msg = stmt
@@ -231,6 +239,9 @@ impl MemoryStore {
                     tool_call_id: r.get(5)?,
                     created_at: r.get(6)?,
                     reactions: r.get(7)?,
+                    attachments: r
+                        .get::<_, Option<String>>(8)?
+                        .and_then(|s| serde_json::from_str(&s).ok()),
                 })
             })
             .optional()?;
@@ -267,7 +278,7 @@ impl MemoryStore {
     pub fn last_user_message(&self, conversation_id: &str) -> anyhow::Result<Option<Message>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, created_at, reactions
+            "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, created_at, reactions, attachments
              FROM messages WHERE conversation_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1",
         )?;
         let msg = stmt
@@ -282,6 +293,9 @@ impl MemoryStore {
                     tool_call_id: r.get(5)?,
                     created_at: r.get(6)?,
                     reactions: r.get(7)?,
+                    attachments: r
+                        .get::<_, Option<String>>(8)?
+                        .and_then(|s| serde_json::from_str(&s).ok()),
                 })
             })
             .optional()?;
@@ -387,13 +401,27 @@ impl MemoryStore {
         tool_calls: Option<&serde_json::Value>,
         tool_call_id: Option<&str>,
     ) -> anyhow::Result<i64> {
+        self.append_message_full(conversation_id, role, content, tool_calls, tool_call_id, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_message_full(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+        tool_calls: Option<&serde_json::Value>,
+        tool_call_id: Option<&str>,
+        attachments: Option<&serde_json::Value>,
+    ) -> anyhow::Result<i64> {
         let ts = now();
         let tc = tool_calls.map(|v| v.to_string());
+        let att = attachments.map(|v| v.to_string());
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO messages (conversation_id, role, content, tool_calls, tool_call_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![conversation_id, role, content, tc, tool_call_id, ts],
+            "INSERT INTO messages (conversation_id, role, content, tool_calls, tool_call_id, created_at, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![conversation_id, role, content, tc, tool_call_id, ts, att],
         )?;
         let id = conn.last_insert_rowid();
         conn.execute(
@@ -412,16 +440,31 @@ impl MemoryStore {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn set_memory_pinned(&self, id: i64, pinned: bool) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE memories SET pinned = ?2 WHERE id = ?1",
+            params![id, pinned as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn pinned_memories(&self) -> anyhow::Result<Vec<Memory>> {
+        Ok(self.list_memories()?.into_iter().filter(|m| m.pinned).collect())
+    }
+
     pub fn list_memories(&self) -> anyhow::Result<Vec<Memory>> {
         let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT id, text, tags, created_at FROM memories ORDER BY id DESC")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, text, tags, created_at, pinned FROM memories ORDER BY pinned DESC, id DESC",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(Memory {
                 id: r.get(0)?,
                 text: r.get(1)?,
                 tags: r.get(2)?,
                 created_at: r.get(3)?,
+                pinned: r.get::<_, i64>(4)? != 0,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -479,14 +522,28 @@ impl MemoryStore {
 /// Bring databases created by earlier versions up to the current schema.
 /// Runs on every open and is idempotent.
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
-    let columns: Vec<String> = {
+    let message_columns: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
         rows.collect::<Result<_, _>>()?
     };
-    if !columns.iter().any(|c| c == "reactions") {
+    if !message_columns.iter().any(|c| c == "reactions") {
         conn.execute(
             "ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !message_columns.iter().any(|c| c == "attachments") {
+        conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT", [])?;
+    }
+    let memory_columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(memories)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if !memory_columns.is_empty() && !memory_columns.iter().any(|c| c == "pinned") {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }

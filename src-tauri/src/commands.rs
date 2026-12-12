@@ -33,6 +33,7 @@ pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState
     let planner = Arc::new(Planner);
     let orchestrator = Arc::new(Orchestrator::new());
     let computer = Arc::new(ComputerState::default());
+    let browser = Arc::new(crate::tools::browser::BrowserState::new());
     let web = Arc::new(WebModule::new(&cfg));
     let mcp = Arc::new(McpHost::new(cfg.mcp.servers.clone()));
 
@@ -48,6 +49,7 @@ pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState
         planner,
         orchestrator,
         computer,
+        browser,
         web,
         mcp,
         data_dir: data_dir.to_path_buf(),
@@ -429,12 +431,18 @@ pub fn mcp_list_servers(state: S<'_>) -> Vec<crate::mcp::host::ServerStatus> {
 pub async fn mcp_connect(state: S<'_>, name: String) -> Result<Vec<String>, String> {
     let tools = state.mcp.connect(&name).await.map_err(|e| e.to_string())?;
     state.mcp.register_tools(&state.registry, state.inner().clone());
+    state
+        .bus
+        .emit(crate::events::HarnessEvent::new("tools_changed", json!({ "server": name })));
     Ok(tools)
 }
 
 #[tauri::command]
 pub async fn mcp_disconnect(state: S<'_>, name: String) -> Result<(), String> {
     state.mcp.disconnect(&name).await;
+    state
+        .bus
+        .emit(crate::events::HarnessEvent::new("tools_changed", json!({ "server": name })));
     Ok(())
 }
 
@@ -545,6 +553,8 @@ pub fn edit_message(state: S<'_>, conversation: String, message_id: i64, text: S
             images: Vec::new(),
             model: None,
             regenerate: true,
+            thinking: None,
+            force_plan: false,
         },
     );
     Ok(())
@@ -561,6 +571,8 @@ pub fn regenerate(state: S<'_>, conversation: String, model: Option<String>) -> 
             images: Vec::new(),
             model,
             regenerate: true,
+            thinking: None,
+            force_plan: false,
         },
     );
     Ok(())
@@ -647,7 +659,21 @@ pub fn task_toggle(state: S<'_>, id: i64, enabled: bool) -> Result<Vec<crate::st
 #[tauri::command]
 pub fn files_list(state: S<'_>, path: String) -> Result<Vec<crate::tools::files::DirEntry>, String> {
     let cfg = state.config.read().files.clone();
+    // Empty path opens the app project folder, where agent work happens.
+    let path = if path.trim().is_empty() {
+        state.data_dir.join("projects").display().to_string()
+    } else {
+        path
+    };
     crate::tools::files::list_dir(&cfg, &path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn pin_memory(state: S<'_>, id: i64, pinned: bool) -> Result<(), String> {
+    state
+        .store
+        .set_memory_pinned(id, pinned)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

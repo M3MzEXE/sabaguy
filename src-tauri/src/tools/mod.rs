@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod computer;
 pub mod files;
 pub mod git;
@@ -12,14 +13,45 @@ use crate::harness::registry::{Tool, ToolContext, ToolError, ToolFuture, ToolReg
 pub fn register_all(registry: &ToolRegistry, state: Arc<crate::AppState>) {
     register_web_tools(registry, state.clone());
     register_memory_tools(registry, state.clone());
+    register_memory_pin_tool(registry, state.clone());
     register_skill_tools(registry, state.clone());
     register_file_tools(registry, state.clone());
     register_git_tools(registry, state.clone());
     register_profile_tools(registry, state.clone());
     register_task_tools(registry, state.clone());
+    register_plan_tool(registry);
+    register_browser_tools(registry, state.clone());
+    register_subagent_tool(registry);
     register_computer_tools(registry, state);
 }
 
+fn register_plan_tool(registry: &ToolRegistry) {
+    registry.register(Arc::new(AsyncTool {
+        name: "make_plan".to_string(),
+        description: "Create a working plan for a multi-step task. Call it when the request needs several steps; pass 2-5 concrete steps in order.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "detail": { "type": "string" }
+                        },
+                        "required": ["title"]
+                    }
+                }
+            },
+            "required": ["steps"]
+        }),
+        func: |_args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+            Box::pin(async move { Ok(json!({ "ok": true })) })
+        },
+    }));
+}
 /// A tool defined inline from an async closure.
 struct AsyncTool<F> {
     name: String,
@@ -56,7 +88,6 @@ macro_rules! async_tool {
         }
     };
 }
-
 fn register_web_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
     let s = state.clone();
     registry.register(Arc::new(async_tool!(
@@ -175,6 +206,32 @@ fn register_memory_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
     )));
 }
 
+fn register_memory_pin_tool(registry: &ToolRegistry, state: Arc<crate::AppState>) {
+    let s = state.clone();
+    registry.register(Arc::new(async_tool!(
+        "pin_memory",
+        "Pin or unpin a long-term memory so it is always in context on every turn.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "pinned": { "type": "boolean", "default": true }
+            },
+            "required": ["id"]
+        }),
+        move |args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+            let s = s.clone();
+            Box::pin(async move {
+                let id = args["id"].as_i64().unwrap_or(0);
+                let pinned = args["pinned"].as_bool().unwrap_or(true);
+                s.store
+                    .set_memory_pinned(id, pinned)
+                    .map_err(|e| ToolError::new(e.to_string()))?;
+                Ok(json!({ "ok": true, "id": id, "pinned": pinned }))
+            })
+        }
+    )));
+}
 fn register_skill_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
     let s = state.clone();
     registry.register(Arc::new(async_tool!(
@@ -302,10 +359,13 @@ fn register_file_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
             "type": "object",
             "properties": { "path": { "type": "string", "description": "Directory path; empty means the home directory" } }
         }),
-        move |args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+        move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
             let s = s.clone();
+            let conversation = ctx.conversation.clone();
             Box::pin(async move {
-                let path = args["path"].as_str().unwrap_or("").to_string();
+                let input = args["path"].as_str().unwrap_or("");
+                let root = crate::tools::files::workspace_root(&s.data_dir, &conversation);
+                let path = crate::tools::files::resolve_in_workspace(&root, input).display().to_string();
                 let cfg = s.config.read().files.clone();
                 let entries = crate::tools::files::list_dir(&cfg, &path)
                     .map_err(|e| ToolError::new(e.to_string()))?;
@@ -323,12 +383,15 @@ fn register_file_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
             "properties": { "path": { "type": "string" } },
             "required": ["path"]
         }),
-        move |args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+        move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
             let s = s.clone();
+            let conversation = ctx.conversation.clone();
             Box::pin(async move {
-                let path = args["path"].as_str().unwrap_or("");
+                let input = args["path"].as_str().unwrap_or("");
+                let root = crate::tools::files::workspace_root(&s.data_dir, &conversation);
+                let path = crate::tools::files::resolve_in_workspace(&root, input).display().to_string();
                 let cfg = s.config.read().files.clone();
-                let content = crate::tools::files::read_file(&cfg, path)
+                let content = crate::tools::files::read_file(&cfg, &path)
                     .map_err(|e| ToolError::new(e.to_string()))?;
                 Ok(json!({ "ok": true, "path": path, "content": content }))
             })
@@ -347,13 +410,16 @@ fn register_file_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
             },
             "required": ["path", "content"]
         }),
-        move |args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+        move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
             let s = s.clone();
+            let conversation = ctx.conversation.clone();
             Box::pin(async move {
-                let path = args["path"].as_str().unwrap_or("");
+                let input = args["path"].as_str().unwrap_or("");
+                let root = crate::tools::files::workspace_root(&s.data_dir, &conversation);
+                let path = crate::tools::files::resolve_in_workspace(&root, input).display().to_string();
                 let content = args["content"].as_str().unwrap_or("");
                 let cfg = s.config.read().files.clone();
-                let bytes = crate::tools::files::write_file(&cfg, path, content)
+                let bytes = crate::tools::files::write_file(&cfg, &path, content)
                     .map_err(|e| ToolError::new(e.to_string()))?;
                 Ok(json!({ "ok": true, "path": path, "bytes": bytes }))
             })
@@ -374,15 +440,18 @@ fn register_file_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
             },
             "required": ["path", "find", "replace"]
         }),
-        move |args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+        move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
             let s = s.clone();
+            let conversation = ctx.conversation.clone();
             Box::pin(async move {
-                let path = args["path"].as_str().unwrap_or("");
+                let input = args["path"].as_str().unwrap_or("");
+                let root = crate::tools::files::workspace_root(&s.data_dir, &conversation);
+                let path = crate::tools::files::resolve_in_workspace(&root, input).display().to_string();
                 let find = args["find"].as_str().unwrap_or("");
                 let replace = args["replace"].as_str().unwrap_or("");
                 let all = args["all"].as_bool().unwrap_or(false);
                 let cfg = s.config.read().files.clone();
-                let count = crate::tools::files::edit_file(&cfg, path, find, replace, all)
+                let count = crate::tools::files::edit_file(&cfg, &path, find, replace, all)
                     .map_err(|e| ToolError::new(e.to_string()))?;
                 Ok(json!({ "ok": true, "path": path, "replaced": count }))
             })
@@ -614,4 +683,152 @@ pub fn parse_schedule(args: &Value) -> Result<crate::store::TaskSchedule, ToolEr
             time: args["time"].as_str().unwrap_or("09:00").to_string(),
         }),
     }
+}
+
+fn register_browser_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
+    let tool_defs: Vec<(&str, &str, Value)> = vec![
+        (
+            "browser_open",
+            "Open a URL in the built-in headless browser and return the page as markdown. Use this to navigate the web yourself.",
+            json!({ "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }),
+        ),
+        (
+            "browser_click",
+            "Click an element (CSS selector) in the built-in browser and return the resulting page.",
+            json!({ "type": "object", "properties": { "selector": { "type": "string" } }, "required": ["selector"] }),
+        ),
+        (
+            "browser_type",
+            "Type text into an element (CSS selector) in the built-in browser.",
+            json!({ "type": "object", "properties": { "selector": { "type": "string" }, "text": { "type": "string" } }, "required": ["selector", "text"] }),
+        ),
+        (
+            "browser_extract",
+            "Return the current browser page as markdown.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        (
+            "browser_screenshot",
+            "Screenshot the current browser page (PNG data URL, saved to the thread workspace).",
+            json!({ "type": "object", "properties": {} }),
+        ),
+    ];
+
+    for (name, description, parameters) in tool_defs {
+        let s = state.clone();
+        let tool_name = name.to_string();
+        registry.register(Arc::new(AsyncTool {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters,
+            func: move |args: Value, _ctx: &ToolContext| -> ToolFuture<'static> {
+                let s = s.clone();
+                let tool_name = tool_name.clone();
+                Box::pin(async move {
+                    let browser = s.browser.clone();
+                    match tool_name.as_str() {
+                        "browser_open" => {
+                            let url = args["url"].as_str().unwrap_or("").to_string();
+                            if url.trim().is_empty() {
+                                return Err(ToolError::new("url is required"));
+                            }
+                            let (title, md, final_url) =
+                                tokio::task::spawn_blocking(move || browser.open(&url))
+                                    .await
+                                    .map_err(|e| ToolError::new(e.to_string()))?
+                                    .map_err(|e| ToolError::new(e.to_string()))?;
+                            Ok(json!({ "ok": true, "title": title, "url": final_url, "markdown": md.chars().take(12000).collect::<String>() }))
+                        }
+                        "browser_click" => {
+                            let selector = args["selector"].as_str().unwrap_or("").to_string();
+                            let (title, md, final_url) =
+                                tokio::task::spawn_blocking(move || browser.click(&selector))
+                                    .await
+                                    .map_err(|e| ToolError::new(e.to_string()))?
+                                    .map_err(|e| ToolError::new(e.to_string()))?;
+                            Ok(json!({ "ok": true, "title": title, "url": final_url, "markdown": md.chars().take(12000).collect::<String>() }))
+                        }
+                        "browser_type" => {
+                            let selector = args["selector"].as_str().unwrap_or("").to_string();
+                            let text = args["text"].as_str().unwrap_or("").to_string();
+                            let msg = tokio::task::spawn_blocking(move || browser.type_text(&selector, &text))
+                                .await
+                                .map_err(|e| ToolError::new(e.to_string()))?
+                                .map_err(|e| ToolError::new(e.to_string()))?;
+                            Ok(json!({ "ok": true, "result": msg }))
+                        }
+                        "browser_extract" => {
+                            let (title, md, final_url) =
+                                tokio::task::spawn_blocking(move || browser.extract())
+                                    .await
+                                    .map_err(|e| ToolError::new(e.to_string()))?
+                                    .map_err(|e| ToolError::new(e.to_string()))?;
+                            Ok(json!({ "ok": true, "title": title, "url": final_url, "markdown": md.chars().take(12000).collect::<String>() }))
+                        }
+                        _ => {
+                            let png = tokio::task::spawn_blocking(move || browser.screenshot())
+                                .await
+                                .map_err(|e| ToolError::new(e.to_string()))?
+                                .map_err(|e| ToolError::new(e.to_string()))?;
+                            use base64::Engine;
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                            Ok(json!({ "ok": true, "dataUrl": format!("data:image/png;base64,{b64}") }))
+                        }
+                    }
+                })
+            },
+        }));
+    }
+
+    let s = state;
+    registry.register(Arc::new(AsyncTool {
+        name: "browser_download".to_string(),
+        description: "Download a file URL into the thread workspace and return its path.".to_string(),
+        parameters: json!({ "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }),
+        func: move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
+            let s = s.clone();
+            let conversation = ctx.conversation.clone();
+            Box::pin(async move {
+                let url = args["url"].as_str().unwrap_or("").to_string();
+                if url.trim().is_empty() {
+                    return Err(ToolError::new("url is required"));
+                }
+                let dir = crate::tools::files::workspace_root(&s.data_dir, &conversation).join("downloads");
+                let saved = crate::tools::browser::download(&s.web.http, &url, &dir)
+                    .await
+                    .map_err(|e| ToolError::new(e.to_string()))?;
+                Ok(json!({ "ok": true, "saved": saved }))
+            })
+        },
+    }));
+}
+
+fn register_subagent_tool(registry: &ToolRegistry) {
+    registry.register(Arc::new(AsyncTool {
+        name: "spawn_subagent".to_string(),
+        description: "Delegate a focused subtask (reading many files, research, a small investigation) to a bounded sub-agent. It returns a summary report so your own context stays clean.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "task": { "type": "string", "description": "Complete self-contained instructions for the sub-agent" },
+                "max_steps": { "type": "integer", "minimum": 1, "maximum": 12, "default": 6 }
+            },
+            "required": ["task"]
+        }),
+        func: move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
+            let conversation = ctx.conversation.clone();
+            let state = ctx.state.clone();
+            Box::pin(async move {
+                let task = args["task"].as_str().unwrap_or("").to_string();
+                if task.trim().is_empty() {
+                    return Err(ToolError::new("task is required"));
+                }
+                let steps = args["max_steps"].as_u64().unwrap_or(6).clamp(1, 12) as usize;
+                let report = crate::harness::subagent::run(state, &conversation, &task, steps)
+                    .await
+                    .map_err(ToolError::new)?;
+                Ok(json!({ "ok": true, "report": report }))
+            })
+        },
+    }));
 }

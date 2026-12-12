@@ -42,8 +42,16 @@ impl McpClient {
     pub async fn connect(cfg: &McpServerConfig) -> anyhow::Result<Self> {
         let transport = match cfg.transport.as_str() {
             "stdio" => {
-                let mut cmd = tokio::process::Command::new(&cfg.command);
-                cmd.args(&cfg.args)
+                if cfg.command.trim().is_empty() {
+                    anyhow::bail!(
+                        "MCP server '{}' has no command. Fill in Command (e.g. npx) or switch its transport to http.",
+                        cfg.name
+                    );
+                }
+                let (program, prefix) = resolve_command(&cfg.command);
+                let mut cmd = tokio::process::Command::new(&program);
+                cmd.args(&prefix)
+                    .args(&cfg.args)
                     .envs(&cfg.env)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -54,7 +62,11 @@ impl McpClient {
                     cmd.creation_flags(0x0800_0000);
                 }
                 let mut child = cmd.spawn().map_err(|e| {
-                    anyhow::anyhow!("failed to spawn MCP server '{}': {e}", cfg.name)
+                    anyhow::anyhow!(
+                        "failed to spawn MCP server '{}' ({}): {e}",
+                        cfg.name,
+                        cfg.command
+                    )
                 })?;
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -64,6 +76,7 @@ impl McpClient {
                 let url = cfg
                     .url
                     .clone()
+                    .filter(|u| !u.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("MCP server '{}' needs a url", cfg.name))?;
                 let mut headers = std::collections::HashMap::new();
                 for (k, v) in &cfg.env {
@@ -237,6 +250,52 @@ fn extract_sse_json(body: &str) -> Option<&str> {
     last
 }
 
+/// Find an executable on PATH, honoring PATHEXT (so `npx` resolves to npx.cmd).
+pub fn which(command: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
+    for dir in std::env::split_paths(&path) {
+        let direct = dir.join(command);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for ext in exts.split(';') {
+            let ext = ext.trim();
+            if ext.is_empty() {
+                continue;
+            }
+            let candidate = dir.join(format!("{command}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// On Windows, `.cmd`/`.bat` shims (npm, npx, uvx) cannot be executed directly;
+/// run them through `cmd /c`. Returns the program and the args to prepend.
+pub fn resolve_command(command: &str) -> (String, Vec<String>) {
+    match which(command) {
+        Some(path) => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if ext == "cmd" || ext == "bat" {
+                (
+                    "cmd".to_string(),
+                    vec!["/c".to_string(), path.display().to_string()],
+                )
+            } else {
+                (path.display().to_string(), Vec::new())
+            }
+        }
+        None => (command.to_string(), Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +306,48 @@ mod tests {
         let json = extract_sse_json(body).unwrap();
         let v: Value = serde_json::from_str(json).unwrap();
         assert_eq!(v["result"]["ok"], true);
+    }
+}
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_real_executables() {
+        #[cfg(windows)]
+        {
+            let found = which("cmd");
+            assert!(found.is_some(), "cmd.exe must be on PATH");
+            let (program, prefix) = resolve_command("cmd");
+            assert!(program.to_lowercase().ends_with("cmd.exe"));
+            assert!(prefix.is_empty());
+        }
+    }
+
+    #[test]
+    fn wraps_cmd_shims() {
+        // A temporary PATH containing only a .cmd shim must be wrapped with cmd /c.
+        let dir = std::env::temp_dir().join(format!("sabaguy-shim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("fake-npx.cmd");
+        std::fs::write(&shim, "@echo off\n").unwrap();
+        let old = std::env::var_os("PATH");
+        std::env::set_var("PATH", &dir);
+        let (program, prefix) = resolve_command("fake-npx");
+        match old {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        {
+            assert_eq!(program, "cmd");
+            assert_eq!(prefix[0], "/c");
+            assert!(prefix[1].to_lowercase().ends_with("fake-npx.cmd"));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (program, prefix);
+        }
     }
 }

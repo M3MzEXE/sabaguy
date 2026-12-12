@@ -1,6 +1,6 @@
 [package]
 name = "sabaguy"
-version = "1.2.0"
+version = "2.0.0"
 description = "A local-first personal agent runtime for Windows"
 authors = ["sabaguy"]
 license = "AGPL-3.0-only"
@@ -33,6 +33,7 @@ base64 = "0.22"
 parking_lot = "0.12"
 anyhow = "1"
 screenshots = "0.8"
+headless_chrome = "1"
 png = "0.17"
 enigo = "0.2"
 

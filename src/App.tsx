@@ -16,15 +16,17 @@ import { SkillsView } from "./components/SkillsView";
 import { ToolsView } from "./components/ToolsView";
 import { MemoryView } from "./components/MemoryView";
 import { SettingsView } from "./components/SettingsView";
+import { ArtifactsView } from "./components/ArtifactsView";
 import { TasksView } from "./components/TasksView";
 import { FilesView } from "./components/FilesView";
 import { Onboarding } from "./components/Onboarding";
 import { WhatsNew } from "./components/WhatsNew";
 
-type View = "chat" | "tasks" | "files" | "skills" | "web" | "tools" | "memory" | "settings";
+type View = "chat" | "artifacts" | "tasks" | "files" | "skills" | "web" | "tools" | "memory" | "settings";
 
 const NAV: { id: View; label: string; glyph: string }[] = [
   { id: "chat", label: "Chat", glyph: "◒" },
+  { id: "artifacts", label: "Artifacts", glyph: "◫" },
   { id: "tasks", label: "Tasks", glyph: "◷" },
   { id: "files", label: "Files", glyph: "▤" },
   { id: "skills", label: "Skills", glyph: "⌘" },
@@ -51,6 +53,7 @@ export default function App() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const [stats, setStats] = useState<{ tokensPerSec: number; model: string } | null>(null);
   const activeRef = useRef<string>("");
 
   activeRef.current = conversationId;
@@ -106,6 +109,12 @@ export default function App() {
             setRunning(false);
             const detail = e.data.detail as Record<string, unknown> | undefined;
             if (detail?.model) setModel(String(detail.model));
+            if (detail?.tokensPerSec !== undefined) {
+              setStats({
+                tokensPerSec: Number(detail.tokensPerSec),
+                model: String(detail.model ?? ""),
+              });
+            }
             setTimeout(async () => {
               setMessages(await api.loadConversation(activeRef.current).catch(() => []));
               setLive([]);
@@ -167,7 +176,13 @@ export default function App() {
 
   useHarnessEvents(handleEvent);
 
-  const send = async (text: string, model: string | null, images: string[]) => {
+  const send = async (
+    text: string,
+    model: string | null,
+    images: string[],
+    thinking: string | null,
+    forcePlan: boolean
+  ) => {
     let conv = conversationId;
     if (!conv) {
       conv = await api.newConversation();
@@ -188,7 +203,7 @@ export default function App() {
     setRunning(true);
     setRunState("running");
     try {
-      await api.sendMessage({ conversation: conv, text, model, images });
+      await api.sendMessage({ conversation: conv, text, model, images, thinking, forcePlan });
     } catch (e) {
       setRunning(false);
       setRunState("error");
@@ -392,7 +407,7 @@ export default function App() {
           ))}
         </div>
         <div className="sidebar-foot">
-          <span>ctrl+n new · ctrl+\ panel · v1.1</span>
+          <span>ctrl+n new · ctrl+\ panel · v2.0</span>
         </div>
       </aside>
 
@@ -419,6 +434,7 @@ export default function App() {
               messages={messages}
               live={live}
               running={running}
+              stats={stats}
               draft={draftMessage}
               onDraftConsumed={() => setDraftMessage("")}
               onSend={send}
@@ -428,6 +444,7 @@ export default function App() {
               onReact={react}
             />
           )}
+          {view === "artifacts" && <ArtifactsView currentConversation={conversationId} />}
           {view === "tasks" && <TasksView />}
           {view === "files" && <FilesView />}
           {view === "skills" && (

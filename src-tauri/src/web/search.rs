@@ -19,50 +19,79 @@ pub async fn search(
     }
 }
 
-/// Built-in search: queries DuckDuckGo's HTML endpoint and extracts results.
-/// No external server or API key needed.
+/// Built-in search: queries DuckDuckGo and extracts results.
+/// No external server or API key needed. Tries the lite endpoint first,
+/// then the classic HTML endpoint.
 async fn builtin(
     http: &reqwest::Client,
     query: &str,
     count: usize,
 ) -> anyhow::Result<Vec<SearchResult>> {
-    let resp = http
-        .get("https://html.duckduckgo.com/html/")
-        .query(&[("q", query)])
-        .header("Accept", "text/html")
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "built-in search returned {}; try a SearXNG URL or an API provider in Settings -> Web",
-            resp.status()
-        );
-    }
-    let html = resp.text().await?;
-    let doc = Html::parse_document(&html);
-    let block = Selector::parse(".result").expect("selector");
-    let link = Selector::parse("a.result__a").expect("selector");
-    let snippet = Selector::parse(".result__snippet").expect("selector");
-
-    let mut out = Vec::new();
-    for item in doc.select(&block) {
-        let Some(a) = item.select(&link).next() else { continue };
-        let href = a.value().attr("href").unwrap_or("");
-        let Some(url) = decode_ddg_href(href) else { continue };
-        out.push(SearchResult {
-            title: a.text().collect::<String>().trim().to_string(),
-            url,
-            snippet: item
-                .select(&snippet)
-                .next()
-                .map(|s| s.text().collect::<String>().trim().to_string())
-                .unwrap_or_default(),
-        });
-        if out.len() >= count {
-            break;
+    let mut last_error = String::new();
+    for (url, block_sel, link_sel, snippet_sel) in [
+        ("https://lite.duckduckgo.com/lite/", "a.result-link", "a.result-link", ".result-snippet"),
+        ("https://html.duckduckgo.com/html/", ".result", "a.result__a", ".result__snippet"),
+    ] {
+        let resp = match http
+            .get(url)
+            .query(&[("q", query)])
+            .header("Accept", "text/html")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_error = format!("request to {url} failed: {e}");
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_error = format!("{url} returned HTTP {}", resp.status());
+            continue;
         }
+        let html = resp.text().await.unwrap_or_default();
+        let doc = Html::parse_document(&html);
+        let block = Selector::parse(block_sel).expect("selector");
+        let link = Selector::parse(link_sel).expect("selector");
+        let snippet = Selector::parse(snippet_sel).expect("selector");
+
+        let mut out = Vec::new();
+        for item in doc.select(&block) {
+            let a = if item.value().name() == "a" {
+                item
+            } else {
+                match item.select(&link).next() {
+                    Some(a) => a,
+                    None => continue,
+                }
+            };
+            let href = a.value().attr("href").unwrap_or("");
+            let Some(url) = decode_ddg_href(href) else { continue };
+            let title = a.text().collect::<String>().trim().to_string();
+            if title.is_empty() || url.contains("duckduckgo.com") {
+                continue;
+            }
+            // On the lite layout the snippet follows the link in the same table.
+            let snippet_text = doc
+                .select(&snippet)
+                .nth(out.len())
+                .map(|s| s.text().collect::<String>().trim().to_string())
+                .unwrap_or_default();
+            out.push(SearchResult { title, url, snippet: snippet_text });
+            if out.len() >= count {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        last_error = format!("{url} returned a page with no parsable results");
     }
-    Ok(out)
+    anyhow::bail!(
+        "web search returned no results ({last_error}). DuckDuckGo may be blocking this request; \
+         set a SearXNG URL or a Brave/Tavily key in Settings -> Web."
+    )
 }
 
 /// DuckDuckGo wraps results as `//duckduckgo.com/l/?uddg=<encoded url>`.

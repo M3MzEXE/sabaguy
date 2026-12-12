@@ -51,6 +51,7 @@ impl Router {
         preferred: Option<ModelRef>,
         messages: &[Value],
         tools: &[ToolSpec],
+        reasoning: Option<Value>,
         on_token: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<(Completion, ModelRef), LlmError> {
         let mut chain = Self::chain_for(cfg, category);
@@ -75,7 +76,9 @@ impl Router {
                     on_token(delta);
                 }
             };
-            match client.chat(&model_ref.model, messages, tools, &mut token_cb).await {
+            match client
+                .chat(&model_ref.model, messages, tools, reasoning.clone(), &mut token_cb)
+                .await {
                 Ok(done) => return Ok((done, model_ref)),
                 Err(err) => {
                     if emitted {
@@ -113,7 +116,7 @@ impl Router {
         ];
         let mut sink = |_d: &str| {};
         let (done, _) = self
-            .complete(cfg, category, None, &messages, &[], &mut sink)
+            .complete(cfg, category, None, &messages, &[], None, &mut sink)
             .await?;
         Ok(done.text)
     }

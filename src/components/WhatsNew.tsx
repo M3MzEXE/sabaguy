@@ -1,21 +1,24 @@
 import { useState } from "react";
 
-const VERSION = "1.2.0";
+const VERSION = "2.0.0";
 const KEY = "sabaguy.seenVersion";
 
 const HIGHLIGHTS: { title: string; body: string; tag: string }[] = [
-  { tag: "release", title: "New home", body: "The project now lives at github.com/M3MzEXE/sabaguy. Update checks and downloads follow the renamed repository." },
-  { tag: "license", title: "AGPL-3.0", body: "Sabaguy is released under the GNU Affero General Public License v3. The source stays open, including for network use." },
-  { tag: "agent", title: "Files & git", body: "Browse, read, write and edit files; status, diff, log and commit from the Files page or the agent." },
-  { tag: "proactive", title: "Scheduled tasks", body: "Reminders, daily overviews and recurring checks that run on their own, even in the tray." },
-  { tag: "memory", title: "Always-on profile", body: "Your name, birthday, reminders and preferences stay in context every turn." },
-  { tag: "chat", title: "Message actions", body: "Edit and resend, regenerate, copy and react to any message. Titles can be renamed and threads deleted." },
-  { tag: "rich", title: "Rich UI blocks", body: "Calendars, email drafts, questions, quizzes, timers, cards, charts and graphics rendered right in the thread." },
-  { tag: "artifacts", title: "Artifacts", body: "Long code blocks open in a side panel with live previews for HTML, SVG and Markdown." },
-  { tag: "models", title: "Model switcher", body: "Pick the exact model per conversation instead of relying on category priority." },
-  { tag: "search", title: "Built-in search", body: "Web search works out of the box; SearXNG, Brave and Tavily remain available." },
-  { tag: "desktop", title: "Tray & startup", body: "Minimize to tray, start with Windows, and choose whether boot shows the window or stays in the tray." },
-  { tag: "updates", title: "In-app updates", body: "Sabaguy checks GitHub for new releases and can install them for you." },
+  { tag: "planning", title: "The model decides", body: "No more planning on every message. The agent plans only when it calls make_plan, or when you type /plan." },
+  { tag: "thinking", title: "Reasoning control", body: "Pick off, default, low, medium or max per conversation for models that support it." },
+  { tag: "workspace", title: "Per-thread project folder", body: "Each thread works inside its own folder under the app data dir, with git checkpoints you can recover." },
+  { tag: "browser", title: "Built-in browser", body: "The agent can open pages, click, type, extract content, screenshot and download files in headless Chrome." },
+  { tag: "agents", title: "Sub-agents", body: "spawn_subagent delegates big reads and research so the main thread stays focused." },
+  { tag: "coding", title: "Verify loop", body: "After editing code it runs your verify command and fixes failures before answering." },
+  { tag: "memory", title: "Long threads keep working", body: "History compacts against each model's configured context window instead of silently degrading." },
+  { tag: "mcp", title: "MCP that works", body: "Windows command resolution fixed, clear errors, and servers connect or disconnect without restarting the app." },
+  { tag: "web", title: "Reliable search", body: "Built-in search parses DuckDuckGo lite and tells you when a source blocks it instead of returning nothing." },
+  { tag: "chat", title: "Attachments persist", body: "Images and files you send stay visible in the thread after reload." },
+  { tag: "rich", title: "Artifacts everywhere", body: "Code blocks of 5+ lines become artifacts in the drawer and in the new Artifacts tab." },
+  { tag: "composer", title: "Slash commands", body: "/model, /think, /plan, /search, /file, /skill, /task, /memory and /clear right in the composer." },
+  { tag: "memory", title: "Pinned memories", body: "Star facts and preferences so they are loaded on every turn, next to your profile." },
+  { tag: "speed", title: "Tokens per second", body: "Each answer shows its speed so you can tell which model or setting is slow." },
+  { tag: "updates", title: "Updates from the repo", body: "Sabaguy reads the installer folder at github.com/M3MzEXE/sabaguy and installs the newest version for you." },
 ];
 
 export function WhatsNew() {
@@ -29,11 +32,12 @@ export function WhatsNew() {
   };
   return (
     <div className="permission-backdrop">
-      <div className="onboarding-card" style={{ maxWidth: 620 }}>
+      <div className="onboarding-card" style={{ maxWidth: 640 }}>
         <div className="brand-sub" style={{ marginBottom: 8 }}>what's new</div>
-        <h1 style={{ fontSize: 26, marginBottom: 4 }}>Sabaguy 1.2</h1>
+        <h1 style={{ fontSize: 26, marginBottom: 4 }}>Sabaguy 2.0</h1>
         <p style={{ color: "var(--ink-soft)", marginTop: 0 }}>
-          A new home, an open license, and everything from the 1.1 daily-life agent update.
+          The deep-work update: a real browser, sub-agents, project workspaces, and a quieter
+          harness that only plans when it needs to.
         </p>
         <div className="whatsnew-grid">
           {HIGHLIGHTS.map((h) => (
@@ -45,7 +49,7 @@ export function WhatsNew() {
           ))}
         </div>
         <div className="permission-actions">
-          <button className="primary" onClick={dismiss}>Start using 1.1</button>
+          <button className="primary" onClick={dismiss}>Start using 2.0</button>
         </div>
       </div>
     </div>

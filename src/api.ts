@@ -10,6 +10,7 @@ export interface Routing {
   fast: string[];
   agentic: string[];
   describe_images: boolean;
+  context_windows?: Record<string, number>;
 }
 
 export interface AgentConfig {
@@ -20,6 +21,9 @@ export interface AgentConfig {
   memory_recall_limit: number;
   history_limit: number;
   planning: "auto" | "always" | "never";
+  verify_command: string;
+  compaction_reserve: number;
+  context_window_default: number;
 }
 
 export interface ScheduledTask {
@@ -147,6 +151,7 @@ export interface Message {
   toolCallId: string | null;
   createdAt: string;
   reactions: string;
+  attachments?: string[] | null;
 }
 
 export interface ConversationSummary {
@@ -161,6 +166,7 @@ export interface Memory {
   text: string;
   tags: string;
   createdAt: string;
+  pinned: boolean;
 }
 
 export interface SkillSummary {
@@ -247,6 +253,8 @@ export const api = {
     images?: string[];
     model?: string | null;
     regenerate?: boolean;
+    thinking?: string | null;
+    forcePlan?: boolean;
   }) => invoke<string>("send_message", { request }),
   cancelTurn: (conversation: string) => invoke<boolean>("cancel_turn", { conversation }),
   renameConversation: (id: string, title: string) =>
@@ -287,6 +295,7 @@ export const api = {
   listMemories: () => invoke<Memory[]>("list_memories"),
   addMemory: (text: string, tags?: string) => invoke<number>("add_memory", { text, tags }),
   deleteMemory: (id: number) => invoke<void>("delete_memory", { id }),
+  pinMemory: (id: number, pinned: boolean) => invoke<void>("pin_memory", { id, pinned }),
 
   listSkills: () => invoke<SkillSummary[]>("list_skills"),
   deleteSkill: (name: string) => invoke<void>("delete_skill", { name }),

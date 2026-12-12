@@ -69,3 +69,46 @@ pub async fn commit(repo: &str, message: &str, stage_all: bool) -> GitOutput {
 pub async fn branch_list(repo: &str) -> GitOutput {
     run_git(repo, &["branch", "--no-color"]).await
 }
+
+async fn git_in(repo: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(repo).args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.output().await
+}
+
+/// Commit the workspace state before a turn so changes are recoverable.
+/// Returns the commit label when something was committed.
+pub async fn checkpoint(repo: &std::path::Path) -> Option<String> {
+    if !repo.exists() {
+        return None;
+    }
+    if !repo.join(".git").exists() {
+        let out = git_in(repo, &["init"]).await.ok()?;
+        if !out.status.success() {
+            return None;
+        }
+    }
+    let status = git_in(repo, &["status", "--porcelain"]).await.ok()?;
+    if status.stdout.is_empty() {
+        return None;
+    }
+    git_in(repo, &["add", "-A"]).await.ok()?;
+    let label = format!("checkpoint {}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"));
+    let out = git_in(
+        repo,
+        &[
+            "-c", "user.name=Sabaguy",
+            "-c", "user.email=checkpoint@local",
+            "commit", "-m", &label,
+        ],
+    )
+    .await
+    .ok()?;
+    if out.status.success() {
+        Some(label)
+    } else {
+        None
+    }
+}

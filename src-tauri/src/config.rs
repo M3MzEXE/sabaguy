@@ -108,6 +108,18 @@ pub struct Routing {
     pub fast: Vec<String>,
     pub agentic: Vec<String>,
     pub describe_images: bool,
+    /// Context window in tokens per model id, used for history compaction.
+    pub context_windows: std::collections::BTreeMap<String, usize>,
+}
+
+impl Routing {
+    pub fn context_window_for(&self, model: &str) -> Option<usize> {
+        let bare = model.trim_start_matches("lmstudio:").trim_start_matches("openrouter:");
+        self.context_windows
+            .get(model)
+            .or_else(|| self.context_windows.get(bare))
+            .copied()
+    }
 }
 
 impl Routing {
@@ -202,6 +214,12 @@ pub struct AgentConfig {
     pub memory_recall_limit: usize,
     pub history_limit: usize,
     pub planning: PlanningMode,
+    /// Command the agent runs to verify coding work (e.g. `npm test`). Empty disables.
+    pub verify_command: String,
+    /// Tokens kept free for the reply when compacting history.
+    pub compaction_reserve: usize,
+    /// Default context window when a model has none configured.
+    pub context_window_default: usize,
 }
 
 impl Default for AgentConfig {
@@ -214,6 +232,9 @@ impl Default for AgentConfig {
             memory_recall_limit: 12,
             history_limit: 40,
             planning: PlanningMode::Auto,
+            verify_command: String::new(),
+            compaction_reserve: 4096,
+            context_window_default: 32_000,
         }
     }
 }

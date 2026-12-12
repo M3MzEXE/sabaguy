@@ -18,6 +18,25 @@ pub struct DirEntry {
     pub modified: Option<String>,
 }
 
+/// Each conversation gets its own project folder under the app data dir.
+pub fn workspace_root(data_dir: &Path, conversation: &str) -> PathBuf {
+    let safe: String = conversation
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let id = if safe.is_empty() { "default".to_string() } else { safe };
+    data_dir.join("projects").join(id)
+}
+
+/// Relative paths resolve inside the thread workspace; absolute paths pass through.
+pub fn resolve_in_workspace(root: &Path, input: &str) -> PathBuf {
+    let p = Path::new(input.trim());
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    }
+}
 pub fn check_allowed(cfg: &FilesConfig, path: &Path) -> anyhow::Result<PathBuf> {
     let canonical = if path.exists() {
         path.canonicalize()?

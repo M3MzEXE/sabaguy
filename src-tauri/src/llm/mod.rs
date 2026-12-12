@@ -106,10 +106,23 @@ pub trait LlmClient: Send + Sync {
         model: &str,
         messages: &[Value],
         tools: &[ToolSpec],
+        reasoning: Option<Value>,
         on_token: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<Completion, LlmError>;
 
     async fn list_models(&self) -> Result<Vec<String>, LlmError>;
+}
+
+/// Map the composer's thinking level to provider reasoning parameters.
+/// `off` disables reasoning, low/medium/max pick an effort, `default` omits it.
+pub fn reasoning_param(level: &str) -> Option<Value> {
+    match level {
+        "off" => Some(json!({ "enabled": false })),
+        "low" => Some(json!({ "effort": "low" })),
+        "medium" => Some(json!({ "effort": "medium" })),
+        "max" => Some(json!({ "effort": "high" })),
+        _ => None,
+    }
 }
 
 pub struct HttpLlmClient {
@@ -172,6 +185,7 @@ impl LlmClient for HttpLlmClient {
         model: &str,
         messages: &[Value],
         tools: &[ToolSpec],
+        reasoning: Option<Value>,
         on_token: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<Completion, LlmError> {
         let url = format!("{}/chat/completions", self.base_url);
@@ -182,6 +196,13 @@ impl LlmClient for HttpLlmClient {
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         });
+        // Reasoning parameters are an OpenRouter extension; local servers may
+        // reject unknown keys.
+        if let Some(reasoning) = reasoning {
+            if self.kind == ProviderKind::OpenRouter {
+                body["reasoning"] = reasoning;
+            }
+        }
         if !tools.is_empty() {
             body["tools"] = Value::Array(
                 tools
