@@ -1,0 +1,16 @@
+name = "summarize-url"
+description = "Fetch a URL and summarize it at the requested depth."
+category = "web"
+kind = "prompt"
+params = [
+  { name = "url", description = "Page to summarize", required = true },
+  { name = "style", description = "Summary style", required = false, default = "concise bullet points" },
+]
+body = """
+Use the web_fetch tool on {{url}}.
+Then produce a {{style}} summary that covers:
+- what the page is about
+- the key claims or data
+- anything actionable or worth remembering
+If the page is long, prioritize the main content over navigation boilerplate.
+"""

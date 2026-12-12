@@ -1,0 +1,747 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, State};
+
+use crate::config::{self, AppConfig};
+use crate::events::EventBus;
+use crate::harness::orchestrator::{Orchestrator, TurnRequest};
+use crate::harness::planner::Planner;
+use crate::harness::registry::ToolRegistry;
+use crate::llm::router::Router;
+use crate::mcp::host::McpHost;
+use crate::skills::SkillStore;
+use crate::store::MemoryStore;
+use crate::tools::computer::ComputerState;
+use crate::web::WebModule;
+use crate::AppState;
+
+type S<'a> = State<'a, Arc<AppState>>;
+
+pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState>> {
+    std::fs::create_dir_all(data_dir)?;
+    let config_path = data_dir.join("sabaguy.toml");
+    let cfg = config::load_or_create(&config_path)?;
+
+    let store = MemoryStore::open(&data_dir.join("sabaguy.sqlite3"))?;
+    let bus = Arc::new(EventBus::new(app.clone()));
+    let router = Arc::new(Router::new(&cfg));
+    let registry = Arc::new(ToolRegistry::new());
+    let skills = Arc::new(SkillStore::load(&data_dir.join("skills"))?);
+    let planner = Arc::new(Planner);
+    let orchestrator = Arc::new(Orchestrator::new());
+    let computer = Arc::new(ComputerState::default());
+    let web = Arc::new(WebModule::new(&cfg));
+    let mcp = Arc::new(McpHost::new(cfg.mcp.servers.clone()));
+
+    let state = Arc::new(AppState {
+        app: app.clone(),
+        config: parking_lot::RwLock::new(cfg.clone()),
+        config_path,
+        store,
+        bus,
+        router,
+        registry,
+        skills,
+        planner,
+        orchestrator,
+        computer,
+        web,
+        mcp,
+        data_dir: data_dir.to_path_buf(),
+        auto_runs: parking_lot::Mutex::new(Vec::new()),
+    });
+
+    crate::tools::register_all(&state.registry, state.clone());
+
+    let enabled: Vec<String> = cfg
+        .mcp
+        .servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.name.clone())
+        .collect();
+    let state_for_mcp = state.clone();
+    tauri::async_runtime::spawn(async move {
+        for name in enabled {
+            if state_for_mcp.mcp.connect(&name).await.is_ok() {
+                state_for_mcp.mcp.register_tools(
+                    &state_for_mcp.registry,
+                    state_for_mcp.clone(),
+                );
+            }
+        }
+    });
+
+    Ok(state)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    providers: Value,
+    routing: crate::config::Routing,
+    web: Value,
+    agent: crate::config::AgentConfig,
+    computer: crate::config::ComputerConfig,
+    paths: Value,
+    mcp: Vec<crate::mcp::host::ServerStatus>,
+    mcp_servers: Vec<crate::config::McpServerConfig>,
+    files: crate::config::FilesConfig,
+    proactive: crate::config::ProactiveConfig,
+    startup: crate::startup::StartupState,
+    version: String,
+}
+
+fn settings_view(state: &AppState) -> SettingsView {
+    let cfg = state.config.read();
+    SettingsView {
+        providers: json!({
+            "openrouter": {
+                "baseUrl": cfg.providers.openrouter.base_url,
+                "hasKey": !cfg.providers.openrouter.api_key.is_empty()
+            },
+            "lmstudio": {
+                "baseUrl": cfg.providers.lmstudio.base_url,
+                "hasKey": !cfg.providers.lmstudio.api_key.is_empty()
+            }
+        }),
+        routing: cfg.routing.clone(),
+        web: json!({
+            "searchProvider": cfg.web.search_provider,
+            "searxngUrl": cfg.web.searxng_url,
+            "hasBraveKey": !cfg.web.brave_api_key.is_empty(),
+            "hasTavilyKey": !cfg.web.tavily_api_key.is_empty(),
+            "hasScrapeKey": !cfg.web.scrape_api_key.is_empty(),
+            "scrapeApiBase": cfg.web.scrape_api_base
+        }),
+        agent: cfg.agent.clone(),
+        computer: cfg.computer.clone(),
+        paths: json!({
+            "configFile": state.config_path.display().to_string(),
+            "dataDir": state.data_dir.display().to_string(),
+            "skillsDir": state.skills.dir().display().to_string()
+        }),
+        mcp: state.mcp.statuses(),
+        mcp_servers: cfg.mcp.servers.clone(),
+        files: cfg.files.clone(),
+        proactive: cfg.proactive.clone(),
+        startup: crate::startup::state(cfg.startup.mode),
+        version: crate::update::CURRENT_VERSION.to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn get_config(state: S<'_>) -> AppConfig {
+    state.config.read().clone()
+}
+
+#[tauri::command]
+pub fn get_settings_view(state: S<'_>) -> SettingsView {
+    settings_view(&state)
+}
+
+#[tauri::command]
+pub fn save_config(state: S<'_>, patch: Value) -> Result<SettingsView, String> {
+    let mut cfg = state.config.read().clone();
+    merge_patch(&mut cfg, &patch);
+    config::save(&state.config_path, &cfg).map_err(|e| e.to_string())?;
+    *state.config.write() = cfg.clone();
+    state.router.reconfigure(&cfg);
+    state.web.update_config(&cfg);
+    state.mcp.set_configs(cfg.mcp.servers.clone());
+    state.skills.reload().map_err(|e| e.to_string())?;
+    Ok(settings_view(&state))
+}
+
+/// Merge a UI patch into config. Secrets are only overwritten when a non-empty
+/// value is supplied, so the UI never has to round-trip keys it cannot see.
+fn merge_patch(cfg: &mut AppConfig, patch: &Value) {
+    if let Some(v) = patch.get("providers") {
+        if let Some(k) = v.pointer("/openrouter/apiKey").and_then(|k| k.as_str()) {
+            if !k.is_empty() {
+                cfg.providers.openrouter.api_key = k.to_string();
+            }
+        }
+        if let Some(u) = v.pointer("/openrouter/baseUrl").and_then(|u| u.as_str()) {
+            if !u.is_empty() {
+                cfg.providers.openrouter.base_url = u.to_string();
+            }
+        }
+        if let Some(k) = v.pointer("/lmstudio/apiKey").and_then(|k| k.as_str()) {
+            if !k.is_empty() {
+                cfg.providers.lmstudio.api_key = k.to_string();
+            }
+        }
+        if let Some(u) = v.pointer("/lmstudio/baseUrl").and_then(|u| u.as_str()) {
+            if !u.is_empty() {
+                cfg.providers.lmstudio.base_url = u.to_string();
+            }
+        }
+    }
+    if let Some(v) = patch.get("routing") {
+        if let Ok(r) = serde_json::from_value::<crate::config::Routing>(v.clone()) {
+            cfg.routing = r;
+        }
+    }
+    if let Some(v) = patch.get("web") {
+        if let Some(p) = v.get("searchProvider") {
+            if let Ok(sp) = serde_json::from_value(p.clone()) {
+                cfg.web.search_provider = sp;
+            }
+        }
+        for (field, target) in [
+            ("searxngUrl", &mut cfg.web.searxng_url),
+            ("scrapeApiBase", &mut cfg.web.scrape_api_base),
+        ] {
+            if let Some(s) = v.get(field).and_then(|s| s.as_str()) {
+                if !s.is_empty() {
+                    *target = s.to_string();
+                }
+            }
+        }
+        for (field, target) in [
+            ("braveApiKey", &mut cfg.web.brave_api_key),
+            ("tavilyApiKey", &mut cfg.web.tavily_api_key),
+            ("scrapeApiKey", &mut cfg.web.scrape_api_key),
+        ] {
+            if let Some(s) = v.get(field).and_then(|s| s.as_str()) {
+                if !s.is_empty() {
+                    *target = s.to_string();
+                }
+            }
+        }
+    }
+    if let Some(v) = patch.get("agent") {
+        if let Ok(a) = serde_json::from_value::<crate::config::AgentConfig>(v.clone()) {
+            cfg.agent = a;
+        }
+    }
+    if let Some(v) = patch.get("computer") {
+        if let Ok(c) = serde_json::from_value::<crate::config::ComputerConfig>(v.clone()) {
+            cfg.computer = c;
+        }
+    }
+    if let Some(v) = patch.get("ui") {
+        if let Ok(u) = serde_json::from_value::<crate::config::UiConfig>(v.clone()) {
+            cfg.ui = u;
+        }
+    }
+    if let Some(v) = patch.get("files") {
+        if let Ok(f) = serde_json::from_value::<crate::config::FilesConfig>(v.clone()) {
+            cfg.files = f;
+        }
+    }
+    if let Some(v) = patch.get("proactive") {
+        if let Ok(p) = serde_json::from_value::<crate::config::ProactiveConfig>(v.clone()) {
+            cfg.proactive = p;
+        }
+    }
+    if let Some(v) = patch.get("mcp") {
+        if let Some(servers) = v.get("servers") {
+            if let Ok(s) = serde_json::from_value::<Vec<crate::config::McpServerConfig>>(servers.clone()) {
+                cfg.mcp.servers = s;
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_models(state: S<'_>) -> Result<Vec<Value>, String> {
+    Ok(state.router.list_models().await)
+}
+
+/// Native LM Studio model listing with load state and capabilities.
+#[tauri::command]
+pub async fn lmstudio_models(
+    state: S<'_>,
+) -> Result<Vec<crate::llm::lmstudio::LmStudioModelInfo>, String> {
+    let base = state.config.read().providers.lmstudio.base_url.clone();
+    let http = reqwest::Client::new();
+    crate::llm::lmstudio::list_models(&http, &base).await
+}
+
+/// Load, unload or download an LM Studio model through the `lms` CLI.
+#[tauri::command]
+pub async fn lmstudio_action(action: String, model: String) -> Result<Value, String> {
+    let action = crate::llm::lmstudio::LmsAction::parse(&action)
+        .ok_or_else(|| format!("unknown LM Studio action '{action}'"))?;
+    crate::llm::lmstudio::run_action(action, &model).await
+}
+
+#[tauri::command]
+pub fn new_conversation(state: S<'_>) -> Result<String, String> {
+    state
+        .store
+        .create_conversation("New conversation")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_conversations(state: S<'_>) -> Result<Vec<crate::store::ConversationSummary>, String> {
+    state.store.list_conversations().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn load_conversation(state: S<'_>, id: String) -> Result<Vec<crate::store::Message>, String> {
+    state.store.load_messages(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn send_message(state: S<'_>, request: TurnRequest) -> Result<String, String> {
+    let conversation = request.conversation.clone();
+    spawn_turn(state.inner().clone(), request);
+    Ok(conversation)
+}
+
+#[tauri::command]
+pub fn cancel_turn(state: S<'_>, conversation: String) -> bool {
+    state.orchestrator.cancel(&conversation)
+}
+
+#[tauri::command]
+pub fn list_memories(state: S<'_>) -> Result<Vec<crate::store::Memory>, String> {
+    state.store.list_memories().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_memory(state: S<'_>, text: String, tags: Option<String>) -> Result<i64, String> {
+    state
+        .store
+        .add_memory(&text, tags.as_deref().unwrap_or(""))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_memory(state: S<'_>, id: i64) -> Result<(), String> {
+    state.store.delete_memory(id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_skills(state: S<'_>) -> Vec<crate::skills::SkillSummary> {
+    state.skills.list()
+}
+
+#[tauri::command]
+pub fn save_skill(state: S<'_>, skill: crate::skills::Skill) -> Result<(), String> {
+    state.skills.save(&skill).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_skill(state: S<'_>, name: String) -> Result<(), String> {
+    state.skills.delete(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn preview_skill(
+    state: S<'_>,
+    name: String,
+    params: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<String, String> {
+    state
+        .skills
+        .render(&name, &params.unwrap_or_default())
+        .map_err(|e| e.to_string())
+}
+
+/// Run a script skill's command with the rendered body, returning its output.
+#[tauri::command]
+pub async fn run_script_skill(
+    state: S<'_>,
+    name: String,
+    params: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<Value, String> {
+    let skill = state
+        .skills
+        .get(&name)
+        .ok_or_else(|| format!("skill '{name}' not found"))?;
+    if skill.kind != crate::skills::SkillKind::Script {
+        return Err("not a script skill".into());
+    }
+    if skill.command.trim().is_empty() {
+        return Err("script skill has no command".into());
+    }
+    let rendered = state
+        .skills
+        .render(&name, &params.unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+
+    let tmp = std::env::temp_dir().join(format!("sabaguy-skill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let body_file = tmp.join("body.txt");
+    std::fs::write(&body_file, rendered).map_err(|e| e.to_string())?;
+
+    let mut cmd = if skill.command.to_lowercase().ends_with(".ps1") {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-File", &skill.command]);
+        c
+    } else {
+        tokio::process::Command::new(&skill.command)
+    };
+    cmd.args(&skill.args).arg(body_file.to_string_lossy().to_string());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = cmd.output().await.map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(json!({
+        "ok": output.status.success(),
+        "code": output.status.code(),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+    }))
+}
+
+#[tauri::command]
+pub fn list_tools(state: S<'_>) -> Vec<crate::llm::ToolSpec> {
+    state.registry.specs()
+}
+
+#[tauri::command]
+pub async fn web_fetch(state: S<'_>, url: String) -> Result<crate::web::PageData, String> {
+    state.web.fetch(&url).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn web_search(
+    state: S<'_>,
+    query: String,
+    count: Option<usize>,
+) -> Result<Vec<crate::web::SearchResult>, String> {
+    state
+        .web
+        .search(&query, count.unwrap_or(5))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn mcp_list_servers(state: S<'_>) -> Vec<crate::mcp::host::ServerStatus> {
+    state.mcp.statuses()
+}
+
+#[tauri::command]
+pub async fn mcp_connect(state: S<'_>, name: String) -> Result<Vec<String>, String> {
+    let tools = state.mcp.connect(&name).await.map_err(|e| e.to_string())?;
+    state.mcp.register_tools(&state.registry, state.inner().clone());
+    Ok(tools)
+}
+
+#[tauri::command]
+pub async fn mcp_disconnect(state: S<'_>, name: String) -> Result<(), String> {
+    state.mcp.disconnect(&name).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mcp_tool_call(
+    state: S<'_>,
+    server: String,
+    tool: String,
+    args: Value,
+) -> Result<Value, String> {
+    state
+        .mcp
+        .call_tool(&server, &tool, args)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn computer_screenshot(state: S<'_>) -> Result<crate::tools::computer::ScreenshotInfo, String> {
+    let dir = state.config.read().computer.screenshot_dir.clone();
+    crate::tools::computer::capture_screenshot(Some(&dir)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn computer_perform(
+    state: S<'_>,
+    action: crate::tools::computer::InputAction,
+    conversation: String,
+) -> Result<Value, String> {
+    let cfg = state.config.read().clone();
+    let preview = action.preview();
+    let approved = state
+        .computer
+        .authorize(
+            &state.bus,
+            &conversation,
+            &action.action,
+            &preview,
+            cfg.computer.permission,
+            &cfg.computer.allowlist,
+        )
+        .await;
+    if !approved {
+        return Ok(json!({ "ok": false, "reason": "not approved" }));
+    }
+    if state.computer.is_aborted() {
+        return Ok(json!({ "ok": false, "reason": "aborted" }));
+    }
+    crate::tools::computer::perform_input(&action).map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true, "performed": preview }))
+}
+
+#[tauri::command]
+pub fn computer_respond(state: S<'_>, id: String, approved: bool) -> bool {
+    state.computer.resolve(&id, approved)
+}
+
+#[tauri::command]
+pub fn computer_abort(state: S<'_>) {
+    state.computer.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Chat management and message actions
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn rename_conversation(state: S<'_>, id: String, title: String) -> Result<(), String> {
+    state
+        .store
+        .rename_conversation(&id, title.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_conversation(state: S<'_>, id: String) -> Result<(), String> {
+    state.store.delete_conversation(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_reaction(state: S<'_>, message_id: i64, reaction: String) -> Result<(), String> {
+    state
+        .store
+        .set_reaction(message_id, &reaction)
+        .map_err(|e| e.to_string())
+}
+
+/// Edit a user message, drop everything after it, and re-run the turn.
+#[tauri::command]
+pub fn edit_message(state: S<'_>, conversation: String, message_id: i64, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("message cannot be empty".into());
+    }
+    state
+        .store
+        .update_message(message_id, &text)
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .delete_messages_after(&conversation, message_id)
+        .map_err(|e| e.to_string())?;
+    spawn_turn(
+        state.inner().clone(),
+        TurnRequest {
+            conversation,
+            text,
+            category: None,
+            images: Vec::new(),
+            model: None,
+            regenerate: true,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn regenerate(state: S<'_>, conversation: String, model: Option<String>) -> Result<(), String> {
+    spawn_turn(
+        state.inner().clone(),
+        TurnRequest {
+            conversation,
+            text: String::new(),
+            category: None,
+            images: Vec::new(),
+            model,
+            regenerate: true,
+        },
+    );
+    Ok(())
+}
+
+fn spawn_turn(state: Arc<AppState>, request: TurnRequest) {
+    let orchestrator = state.orchestrator.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = orchestrator.run_turn(state, request).await {
+            eprintln!("turn failed: {e}");
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Always-on profile
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn profile_get(state: S<'_>) -> Value {
+    crate::profile::load(&state.store)
+}
+
+#[tauri::command]
+pub fn profile_merge(state: S<'_>, patch: Value) -> Result<Value, String> {
+    crate::profile::merge(&state.store, &patch).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tasks
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn tasks_list(state: S<'_>) -> Result<Vec<crate::store::ScheduledTask>, String> {
+    state.store.list_tasks().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn task_create(state: S<'_>, task: Value) -> Result<Vec<crate::store::ScheduledTask>, String> {
+    let schedule = crate::tools::parse_schedule(&task).map_err(|e| e.message)?;
+    let next = crate::scheduler::next_run(&schedule, chrono::Local::now()).map(|d| d.to_rfc3339());
+    state
+        .store
+        .create_task(
+            task["title"].as_str().unwrap_or("task"),
+            task["prompt"].as_str().unwrap_or(""),
+            &schedule,
+            task["conversation"].as_str().unwrap_or(""),
+            next.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+    state.store.list_tasks().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn task_delete(state: S<'_>, id: i64) -> Result<Vec<crate::store::ScheduledTask>, String> {
+    state.store.delete_task(id).map_err(|e| e.to_string())?;
+    state.store.list_tasks().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn task_toggle(state: S<'_>, id: i64, enabled: bool) -> Result<Vec<crate::store::ScheduledTask>, String> {
+    let tasks = state.store.list_tasks().map_err(|e| e.to_string())?;
+    let task = tasks
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| format!("task {id} not found"))?;
+    let next = if enabled {
+        crate::scheduler::next_run(&task.schedule, chrono::Local::now()).map(|d| d.to_rfc3339())
+    } else {
+        None
+    };
+    state
+        .store
+        .set_task_enabled(id, enabled, next.as_deref())
+        .map_err(|e| e.to_string())?;
+    state.store.list_tasks().map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Files and git (UI-facing)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn files_list(state: S<'_>, path: String) -> Result<Vec<crate::tools::files::DirEntry>, String> {
+    let cfg = state.config.read().files.clone();
+    crate::tools::files::list_dir(&cfg, &path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn files_read(state: S<'_>, path: String) -> Result<String, String> {
+    let cfg = state.config.read().files.clone();
+    crate::tools::files::read_file(&cfg, &path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn files_write(state: S<'_>, path: String, content: String) -> Result<u64, String> {
+    let cfg = state.config.read().files.clone();
+    crate::tools::files::write_file(&cfg, &path, &content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn git_status(repo: String) -> crate::tools::git::GitOutput {
+    crate::tools::git::status(&repo).await
+}
+
+#[tauri::command]
+pub async fn git_diff(repo: String, file: Option<String>) -> crate::tools::git::GitOutput {
+    crate::tools::git::diff(&repo, file.as_deref(), false).await
+}
+
+#[tauri::command]
+pub async fn git_log(repo: String) -> crate::tools::git::GitOutput {
+    crate::tools::git::log(&repo, 20).await
+}
+
+// ---------------------------------------------------------------------------
+// Updates and startup
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<crate::update::UpdateInfo, String> {
+    let http = reqwest::Client::new();
+    crate::update::check(&http).await
+}
+
+/// Download the installer and launch it, then quit. The installer replaces
+/// this binary; user data in %APPDATA%\sabaguy is untouched.
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    url: String,
+    name: String,
+) -> Result<(), String> {
+    let http = reqwest::Client::new();
+    let path = crate::update::download_installer(&http, &url, &name).await?;
+    std::process::Command::new(&path)
+        .spawn()
+        .map_err(|e| format!("could not start installer: {e}"))?;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_startup(state: S<'_>) -> crate::startup::StartupState {
+    let mode = state.config.read().startup.mode;
+    crate::startup::state(mode)
+}
+
+#[tauri::command]
+pub fn set_startup(
+    state: S<'_>,
+    autostart: bool,
+    mode: crate::config::StartupMode,
+) -> Result<crate::startup::StartupState, String> {
+    let applied = crate::startup::apply(autostart, mode).map_err(|e| e.to_string())?;
+    let mut cfg = state.config.read().clone();
+    cfg.startup.autostart = applied.autostart;
+    cfg.startup.mode = mode;
+    config::save(&state.config_path, &cfg).map_err(|e| e.to_string())?;
+    *state.config.write() = cfg;
+    Ok(applied)
+}
+
+#[tauri::command]
+pub fn app_version() -> String {
+    crate::update::CURRENT_VERSION.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_keeps_existing_secret() {
+        let mut cfg = AppConfig::default();
+        cfg.providers.openrouter.api_key = "keep-me".into();
+        merge_patch(&mut cfg, &json!({ "providers": { "openrouter": { "apiKey": "" } } }));
+        assert_eq!(cfg.providers.openrouter.api_key, "keep-me");
+        merge_patch(&mut cfg, &json!({ "providers": { "openrouter": { "apiKey": "new" } } }));
+        assert_eq!(cfg.providers.openrouter.api_key, "new");
+    }
+}

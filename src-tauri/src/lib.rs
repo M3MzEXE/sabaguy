@@ -1,0 +1,193 @@
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod events;
+pub mod harness;
+pub mod llm;
+pub mod mcp;
+pub mod profile;
+pub mod scheduler;
+pub mod skills;
+pub mod startup;
+pub mod store;
+pub mod tools;
+pub mod update;
+pub mod web;
+
+use std::sync::Arc;
+
+
+use crate::config::AppConfig;
+use crate::events::EventBus;
+use crate::harness::orchestrator::Orchestrator;
+use crate::harness::planner::Planner;
+use crate::harness::registry::ToolRegistry;
+use crate::llm::router::Router;
+use crate::skills::SkillStore;
+use crate::store::MemoryStore;
+use crate::tools::computer::ComputerState;
+
+pub struct AppState {
+    pub app: tauri::AppHandle,
+    pub config: parking_lot::RwLock<AppConfig>,
+    pub config_path: std::path::PathBuf,
+    pub store: MemoryStore,
+    pub bus: Arc<EventBus>,
+    pub router: Arc<Router>,
+    pub registry: Arc<ToolRegistry>,
+    pub skills: Arc<SkillStore>,
+    pub planner: Arc<Planner>,
+    pub orchestrator: Arc<Orchestrator>,
+    pub computer: Arc<ComputerState>,
+    pub web: Arc<web::WebModule>,
+    pub mcp: Arc<mcp::host::McpHost>,
+    pub data_dir: std::path::PathBuf,
+    /// Timestamps of recent autonomous turns, for the hourly budget.
+    pub auto_runs: parking_lot::Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
+}
+
+impl AppState {
+    /// Reserve a slot for an autonomous turn when under the hourly budget.
+    pub fn allow_auto_run(&self, max_per_hour: u32) -> bool {
+        let now = chrono::Utc::now();
+        let mut runs = self.auto_runs.lock();
+        runs.retain(|t| now.signed_duration_since(*t) < chrono::Duration::hours(1));
+        if runs.len() as u32 >= max_per_hour {
+            return false;
+        }
+        runs.push(now);
+        true
+    }
+}
+
+pub fn run() {
+    let data_dir = dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("sabaguy");
+
+    tauri::Builder::default()
+        .setup(move |app| {
+            use tauri::Manager;
+
+            let state = commands::bootstrap(&data_dir, app.handle().clone())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            app.manage(state.clone());
+
+            setup_tray(app)?;
+
+            // Started by the boot entry in tray mode: stay hidden.
+            if let Some(window) = app.get_webview_window("main") {
+                if !startup::launched_for_tray() {
+                    let _ = window.show();
+                }
+            }
+
+            scheduler::start(state);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_config,
+            commands::save_config,
+            commands::get_settings_view,
+            commands::list_models,
+            commands::lmstudio_models,
+            commands::lmstudio_action,
+            commands::new_conversation,
+            commands::list_conversations,
+            commands::load_conversation,
+            commands::send_message,
+            commands::cancel_turn,
+            commands::rename_conversation,
+            commands::delete_conversation,
+            commands::set_reaction,
+            commands::edit_message,
+            commands::regenerate,
+            commands::list_memories,
+            commands::add_memory,
+            commands::delete_memory,
+            commands::profile_get,
+            commands::profile_merge,
+            commands::tasks_list,
+            commands::task_create,
+            commands::task_delete,
+            commands::task_toggle,
+            commands::files_list,
+            commands::files_read,
+            commands::files_write,
+            commands::git_status,
+            commands::git_diff,
+            commands::git_log,
+            commands::list_skills,
+            commands::save_skill,
+            commands::delete_skill,
+            commands::preview_skill,
+            commands::run_script_skill,
+            commands::list_tools,
+            commands::web_fetch,
+            commands::web_search,
+            commands::mcp_list_servers,
+            commands::mcp_connect,
+            commands::mcp_disconnect,
+            commands::mcp_tool_call,
+            commands::computer_screenshot,
+            commands::computer_perform,
+            commands::computer_respond,
+            commands::computer_abort,
+            commands::check_for_updates,
+            commands::install_update,
+            commands::get_startup,
+            commands::set_startup,
+            commands::app_version,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running sabaguy");
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItem::with_id(app, "show", "Show Sabaguy", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+
+    let mut tray = TrayIconBuilder::new()
+        .tooltip("Sabaguy")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => focus_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+fn focus_main(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}

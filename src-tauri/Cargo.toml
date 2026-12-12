@@ -1,0 +1,52 @@
+[package]
+name = "sabaguy"
+version = "1.2.0"
+description = "A local-first personal agent runtime for Windows"
+authors = ["sabaguy"]
+license = "AGPL-3.0-only"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "sabaguy_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+scraper = "0.19"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+toml = "0.8"
+dirs = "5"
+base64 = "0.22"
+parking_lot = "0.12"
+anyhow = "1"
+screenshots = "0.8"
+png = "0.17"
+enigo = "0.2"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+# debug builds give instant builds when the frontend is served by Vite dev server
+[profile.dev]
+incremental = true
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
+opt-level = "s"

@@ -1,0 +1,15 @@
+name = "find-and-download"
+description = "Search for a file or resource, then save the best match."
+category = "web"
+kind = "prompt"
+params = [
+  { name = "query", description = "What to find", required = true },
+  { name = "save_dir", description = "Where to save it", required = false, default = "the user's Downloads folder" },
+]
+body = """
+Goal: find {{query}} and download it to {{save_dir}}.
+1. Use web_search with a precise query.
+2. Open the most promising results with web_fetch and verify the link actually points at the resource.
+3. Report the direct download URL, the file size if visible, and a one-line description.
+Do not guess URLs. If nothing matches, say so and list the closest candidates.
+"""

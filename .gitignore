@@ -1,0 +1,18 @@
+# dependencies / build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# local data and secrets
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+sabaguy.toml
+.env
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

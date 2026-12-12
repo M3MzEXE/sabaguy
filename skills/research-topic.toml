@@ -1,0 +1,21 @@
+name = "research-topic"
+description = "Research a topic across the web and produce a sourced brief."
+category = "research"
+kind = "prompt"
+params = [
+  { name = "topic", description = "Subject to research", required = true },
+  { name = "depth", description = "How many sources to consult", required = false, default = "4" },
+]
+calls = ["summarize-url"]
+body = """
+Research {{topic}} using at least {{depth}} distinct sources.
+For each source: web_search, pick a credible result, web_fetch it, and note the key facts with its URL.
+Then synthesize:
+## Brief
+A tight overview.
+## Key facts
+Bulleted, each with a source URL.
+## Open questions
+What is still uncertain or contested.
+Prefer primary sources; flag anything that looks outdated.
+"""

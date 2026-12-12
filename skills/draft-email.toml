@@ -1,0 +1,20 @@
+name = "draft-email"
+description = "Turn rough notes into a polished email draft."
+category = "writing"
+kind = "prompt"
+params = [
+  { name = "notes", description = "Rough notes or bullet points", required = true },
+  { name = "tone", description = "Desired tone", required = false, default = "warm and professional" },
+  { name = "recipient", description = "Who it is for", required = false, default = "the recipient" },
+]
+body = """
+Draft an email to {{recipient}} in a {{tone}} tone from these notes:
+
+{{notes}}
+
+Return:
+- Subject line
+- Body (short paragraphs, no filler)
+- A closing line
+Keep it under 150 words unless the notes demand more.
+"""

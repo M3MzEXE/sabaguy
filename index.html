@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Sabaguy - a local-first personal AI agent for Windows. Chat, web, files, git, reminders and skills on your own API keys."
+    />
+    <title>sabaguy · personal agent for Windows</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Serif:wght@500;600&family=Space+Grotesk:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --paper: #ffffff;
+        --paper-soft: #fafaf8;
+        --paper-dim: #f5f4f0;
+        --ink: #1f1d1a;
+        --ink-soft: #4a4741;
+        --ink-faint: #8a857c;
+        --line: #e4e1d9;
+        --line-strong: #cfccc2;
+        --clay: #a4583f;
+        --serif: "IBM Plex Serif", Georgia, serif;
+        --body: "Space Grotesk", "Segoe UI", sans-serif;
+        --mono: "IBM Plex Mono", Consolas, monospace;
+        --ease: cubic-bezier(0.4, 0, 0.2, 1);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font-family: var(--body);
+        font-size: 15px;
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+      .mono {
+        font-family: var(--mono);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--ink-faint);
+      }
+      .wrap {
+        max-width: 880px;
+        margin: 0 auto;
+        padding: 0 32px;
+      }
+      header {
+        border-bottom: 1px solid var(--line);
+      }
+      .top {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        padding: 22px 0;
+      }
+      .brand {
+        font-family: var(--serif);
+        font-weight: 600;
+        font-size: 22px;
+        letter-spacing: -0.02em;
+      }
+      main {
+        padding: 84px 0 72px;
+      }
+      .hero {
+        max-width: 620px;
+      }
+      .kicker {
+        margin: 0 0 20px;
+      }
+      h1 {
+        font-family: var(--serif);
+        font-weight: 500;
+        font-size: clamp(40px, 7vw, 64px);
+        line-height: 1.08;
+        letter-spacing: -0.02em;
+        margin: 0 0 22px;
+      }
+      .lede {
+        color: var(--ink-soft);
+        max-width: 480px;
+        margin: 0 0 34px;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      a.button {
+        display: inline-block;
+        text-decoration: none;
+        font-size: 14px;
+        padding: 11px 22px;
+        border: 1px solid var(--ink);
+        color: var(--paper);
+        background: var(--ink);
+        transition: background 240ms var(--ease), border-color 240ms var(--ease);
+      }
+      a.button:hover {
+        background: var(--clay);
+        border-color: var(--clay);
+      }
+      a.ghost {
+        display: inline-block;
+        text-decoration: none;
+        font-size: 14px;
+        padding: 11px 22px;
+        border: 1px solid var(--line-strong);
+        color: var(--ink);
+        transition: background 240ms var(--ease), border-color 240ms var(--ease);
+      }
+      a.ghost:hover {
+        background: var(--paper-dim);
+        border-color: var(--ink-faint);
+      }
+      .fine {
+        margin: 16px 0 0;
+        font-size: 10px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 1px;
+        background: var(--line);
+        border: 1px solid var(--line);
+        margin-top: 84px;
+      }
+      .cell {
+        background: var(--paper);
+        padding: 18px 16px 20px;
+        transition: background 240ms var(--ease);
+      }
+      .cell:hover {
+        background: var(--paper-soft);
+      }
+      .cell .n {
+        font-family: var(--mono);
+        font-size: 10px;
+        color: var(--clay);
+        display: block;
+        margin-bottom: 10px;
+      }
+      .cell strong {
+        display: block;
+        font-weight: 500;
+        font-size: 13.5px;
+        margin-bottom: 4px;
+      }
+      .cell p {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--ink-faint);
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 18px 0 26px;
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      footer a {
+        color: var(--ink-faint);
+        text-decoration: none;
+        border-bottom: 1px solid transparent;
+        transition: color 240ms var(--ease), border-color 240ms var(--ease);
+      }
+      footer a:hover {
+        color: var(--ink);
+        border-color: var(--line-strong);
+      }
+      @media (max-width: 720px) {
+        .grid {
+          grid-template-columns: repeat(2, 1fr);
+          margin-top: 56px;
+        }
+        main {
+          padding: 56px 0 48px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap top">
+        <div class="brand">sabaguy</div>
+        <div class="mono">v1.1.0 · windows</div>
+      </div>
+    </header>
+
+    <main>
+      <div class="wrap">
+        <section class="hero">
+          <p class="mono kicker">personal agent · local-first</p>
+          <h1>Quiet tools,<br />sharp work.</h1>
+          <p class="lede">
+            A local-first AI agent for Windows. Chat, web, files, git, reminders and skills,
+            running on your own API keys, on your own machine.
+          </p>
+          <div class="actions">
+            <a
+              class="button"
+              href="https://github.com/M3MzEXE/sabaguy/raw/main/src-tauri/target/release/bundle/nsis/Sabaguy_1.2.0_x64-setup.exe"
+              >Download for Windows</a
+            >
+            <a class="ghost" href="https://github.com/M3MzEXE/sabaguy">View source</a>
+          </div>
+          <p class="mono fine">nsis installer · x64 · ~3.6 mb</p>
+        </section>
+
+        <section class="grid" aria-label="Features">
+          <div class="cell">
+            <span class="n">01</span>
+            <strong>Your keys</strong>
+            <p>OpenRouter or LM Studio. Nothing leaves the machine but the calls you authorize.</p>
+          </div>
+          <div class="cell">
+            <span class="n">02</span>
+            <strong>Agent runtime</strong>
+            <p>Tool calls, planning and memory in one harness, not a chat wrapper.</p>
+          </div>
+          <div class="cell">
+            <span class="n">03</span>
+            <strong>Proactive</strong>
+            <p>Scheduled reminders, daily overviews and recurring checks that run on their own.</p>
+          </div>
+          <div class="cell">
+            <span class="n">04</span>
+            <strong>Hands-on</strong>
+            <p>Files, git, web search and scrape, computer use with approval, playable games.</p>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer>
+      <div class="wrap" style="display: flex; justify-content: space-between; width: 100%; flex-wrap: wrap; gap: 12px">
+        <span class="mono">built with rust + tauri</span>
+        <a class="mono" href="https://github.com/M3MzEXE/sabaguy">github.com/M3MzEXE/sabaguy</a>
+      </div>
+    </footer>
+  </body>
+</html>

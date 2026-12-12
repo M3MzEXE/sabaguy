@@ -1,0 +1,29 @@
+{
+  "servers": [
+    {
+      "name": "filesystem",
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\you\\Documents"],
+      "env": {},
+      "enabled": true
+    },
+    {
+      "name": "git",
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "C:\\Users\\you\\repo"],
+      "env": {},
+      "enabled": false
+    },
+    {
+      "name": "remote-docs",
+      "transport": "http",
+      "command": "",
+      "args": [],
+      "url": "https://example.com/mcp",
+      "env": { "Authorization": "Bearer YOUR_TOKEN" },
+      "enabled": false
+    }
+  ]
+}

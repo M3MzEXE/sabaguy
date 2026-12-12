@@ -1,0 +1,22 @@
+name = "play-a-game"
+description = "Play a simple on-screen game by watching screenshots and sending input."
+category = "gaming"
+kind = "prompt"
+params = [
+  { name = "game", description = "Which game", required = true },
+  { name = "goal", description = "What to achieve", required = false, default = "win one round" },
+  { name = "max_actions", description = "Action budget", required = false, default = "40" },
+]
+calls = ["summarize-url"]
+body = """
+You are playing {{game}} on this Windows machine. Goal: {{goal}}. Budget: {{max_actions}} actions.
+
+Loop:
+1. Call computer_screenshot to see the current state.
+2. Describe what you see (score, position, threats, UI state).
+3. Decide the single best next action.
+4. Call computer_input with that action. The user must approve each physical action.
+5. Repeat, tracking progress, until the goal is met or the budget is spent.
+
+Stop immediately if the user aborts or denies an action. Never type outside the game window.
+"""
