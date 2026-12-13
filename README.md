@@ -9,6 +9,31 @@ authorize with your own keys.
 Design language: **Sharp Wabi-Sabi** — squared-off UI, white-based palette, IBM Plex Serif for
 headings, Space Grotesk for body, IBM Plex Mono for labels/code, slow ease-in-out motion.
 
+## What's new in 2.5
+
+- Local speech engines with an in-app model manager (Speech settings): Whisper and Moonshine for live captions, Kokoro multilingual voices for replies. Models are stored on disk and can be swapped or deleted at any time.
+- Conversational mic: listening stays open across rounds, sends after you pause, and resumes. Voice and language are remembered between calls.
+- Calls force reasoning off (zero budget) and tell the model it is on a call with camera frames.
+- Pinned canvas tools (`write_canvas`, `write_overlay`) for interactive canvases and reactive camera overlays.
+- Replies are spoken only once finished, with word-following captions.
+## What's new in 2.4
+
+A deep-audit release: data-loss and security fixes plus agent-quality improvements.
+
+- Turn safety: one turn per thread, dangling tool sequences are repaired, compaction only cuts at turn boundaries, cancels abort the request.
+- Robust streaming: UTF-8-safe SSE parsing, malformed tool arguments are reported instead of silently ignored, partial output is kept, rate limits retry before fallback.
+- MCP: protocol negotiation (2025-06-18), real tool schemas, pagination, graceful shutdown, stderr logs, hot connect/disconnect, per-server header config.
+- Files and git: default roots sandbox new installs, git output is capped, checkpoints per thread, single-instance guard.
+- Proactive: the scheduler no longer blocks on turns, background-thread permissions reach the UI, deleted threads detach their tasks.
+- Agent: verify self-review, auto thread titles, automatic durable-memory extraction, OpenRouter capability metadata in routing.
+- UI: permission queue, background-thread status, stick-to-bottom chat, IME-safe Enter, drag-and-drop and clipboard attachments, Ctrl+K palette, two-step delete.
+## What's new in 2.3
+
+- Call view: camera preview, live captions, spoken replies, push-to-talk voice notes, and voice picker.
+- Full-body tracking (face, hands, pose) with MediaPipe running locally from bundled WASM and models; reactive overlays are sandboxed HTML documents fed landmark frames via postMessage.
+- Browser recovers from dead connections and supports a headed takeover mode; terminal tool with approval; Computer status panel with browser thumbnail and pause/resume.
+- Video attachments become extracted frames; audio files and mic recordings are sent as input_audio; composer model selector no longer overflows.
+- ruNNtime integration: drop Software Mansion's runtime bundle into `public/runntime/` to enable Live Captions and alternate TTS; without it the app uses Windows speech synthesis and model-based transcription.
 ## What's new in 2.0
 
 - Model-decided planning (`make_plan` tool or `/plan`), conversation-aware planner, and goal anchoring after tool rounds.
@@ -152,8 +177,8 @@ npm run tauri build
 This produces the app plus Windows installers:
 
 - `src-tauri/target/release/sabaguy.exe`
-- `src-tauri/target/release/bundle/nsis/Sabaguy_2.2.0_x64-setup.exe` (recommended installer)
-- `src-tauri/target/release/bundle/msi/Sabaguy_2.2.0_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/Sabaguy_2.5.0_x64-setup.exe` (recommended installer)
+- `src-tauri/target/release/bundle/msi/Sabaguy_2.5.0_x64_en-US.msi`
 
 The Settings screen is grouped into tabs (Models, Routing, Web, Agent, Computer, MCP, Paths)
 so every option is at most two clicks away.

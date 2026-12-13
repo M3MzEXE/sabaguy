@@ -36,6 +36,7 @@ export function FilesView() {
   }, []);
 
   const openEntry = async (entry: DirEntry) => {
+    if (dirty && !window.confirm("Discard unsaved changes?")) return;
     if (entry.isDir) {
       browse(entry.path);
       return;

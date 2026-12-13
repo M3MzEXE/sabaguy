@@ -1,6 +1,6 @@
 [package]
 name = "sabaguy"
-version = "2.2.0"
+version = "2.5.0"
 description = "A local-first personal agent runtime for Windows"
 authors = ["sabaguy"]
 license = "AGPL-3.0-only"
@@ -20,9 +20,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 scraper = "0.19"
+encoding_rs = "0.8"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -36,6 +37,7 @@ screenshots = "0.8"
 headless_chrome = "1"
 png = "0.17"
 enigo = "0.2"
+tauri-plugin-single-instance = "2"
 
 [features]
 default = ["custom-protocol"]

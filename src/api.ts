@@ -20,6 +20,8 @@ export interface AgentConfig {
   system_prompt: string;
   memory_recall_limit: number;
   history_limit: number;
+  auto_memory: boolean;
+  auto_title: boolean;
   planning: "auto" | "always" | "never";
   verify_command: string;
   compaction_reserve: number;
@@ -69,6 +71,19 @@ export interface UpdateInfo {
   installerUrl: string | null;
   installerName: string | null;
   releaseUrl: string;
+}
+
+export interface OpenRouterModel {
+  id: string;
+  name?: string;
+  contextLength?: number;
+  inputModalities?: string[];
+  supportedParameters?: string[];
+}
+
+export interface ModelFile {
+  path: string;
+  size: number;
 }
 
 export interface StartupState {
@@ -127,6 +142,7 @@ export interface McpServerConfig {
   command: string;
   args: string[];
   env: Record<string, string>;
+  headers?: Record<string, string>;
   url?: string | null;
   enabled: boolean;
 }
@@ -176,6 +192,7 @@ export interface SkillSummary {
   category: string;
   params: { name: string; description: string; required: boolean; default: string | null }[];
   calls: string[];
+  command: string;
 }
 
 export interface ToolSpec {
@@ -256,6 +273,7 @@ export const api = {
     regenerate?: boolean;
     thinking?: string | null;
     forcePlan?: boolean;
+    call?: boolean;
   }) => invoke<string>("send_message", { request }),
   cancelTurn: (conversation: string) => invoke<boolean>("cancel_turn", { conversation }),
   renameConversation: (id: string, title: string) =>
@@ -282,6 +300,13 @@ export const api = {
   filesRead: (path: string) => invoke<string>("files_read", { path }),
   filesWrite: (path: string, content: string) =>
     invoke<number>("files_write", { path, content }),
+  filesMedia: (path: string) => invoke<string>("files_media", { path }),
+  threadWorkspace: (conversation: string) =>
+    invoke<string>("thread_workspace", { conversation }),
+  modelsList: (prefix = "") => invoke<ModelFile[]>("models_list", { prefix }),
+  modelDownload: (path: string, url?: string, bundled?: string) =>
+    invoke<number>("model_download", { path, url, bundled }),
+  modelDelete: (path: string) => invoke<void>("model_delete", { path }),
   gitStatus: (repo: string) => invoke<GitOutput>("git_status", { repo }),
   gitDiff: (repo: string, file?: string) => invoke<GitOutput>("git_diff", { repo, file }),
   gitLog: (repo: string) => invoke<GitOutput>("git_log", { repo }),
@@ -292,6 +317,8 @@ export const api = {
   setStartup: (autostart: boolean, mode: "window" | "tray") =>
     invoke<StartupState>("set_startup", { autostart, mode }),
   appVersion: () => invoke<string>("app_version"),
+  openrouterModels: () => invoke<OpenRouterModel[]>("openrouter_models"),
+  openLogs: () => invoke<void>("open_logs"),
   setPaused: (paused: boolean) => invoke<void>("set_paused", { paused }),
   isPaused: () => invoke<boolean>("is_paused"),
   browserPeek: () => invoke<string>("browser_peek"),

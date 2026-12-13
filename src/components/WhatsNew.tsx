@@ -1,24 +1,19 @@
 import { useState } from "react";
 
-const VERSION = "2.2.0";
+const VERSION = "2.5.0";
 const KEY = "sabaguy.seenVersion";
 
 const HIGHLIGHTS: { title: string; body: string; tag: string }[] = [
-  { tag: "planning", title: "The model decides", body: "No more planning on every message. The agent plans only when it calls make_plan, or when you type /plan." },
-  { tag: "thinking", title: "Reasoning control", body: "Pick off, default, low, medium or max per conversation for models that support it." },
-  { tag: "workspace", title: "Per-thread project folder", body: "Each thread works inside its own folder under the app data dir, with git checkpoints you can recover." },
-  { tag: "browser", title: "Built-in browser", body: "The agent can open pages, click, type, extract content, screenshot and download files in headless Chrome." },
-  { tag: "agents", title: "Sub-agents", body: "spawn_subagent delegates big reads and research so the main thread stays focused." },
-  { tag: "coding", title: "Verify loop", body: "After editing code it runs your verify command and fixes failures before answering." },
-  { tag: "memory", title: "Long threads keep working", body: "History compacts against each model's configured context window instead of silently degrading." },
-  { tag: "mcp", title: "MCP that works", body: "Windows command resolution fixed, clear errors, and servers connect or disconnect without restarting the app." },
-  { tag: "web", title: "Reliable search", body: "Built-in search parses DuckDuckGo lite and tells you when a source blocks it instead of returning nothing." },
-  { tag: "chat", title: "Attachments persist", body: "Images and files you send stay visible in the thread after reload." },
-  { tag: "rich", title: "Artifacts everywhere", body: "Code blocks of 5+ lines become artifacts in the drawer and in the new Artifacts tab." },
-  { tag: "composer", title: "Slash commands", body: "/model, /think, /plan, /search, /file, /skill, /task, /memory and /clear right in the composer." },
-  { tag: "memory", title: "Pinned memories", body: "Star facts and preferences so they are loaded on every turn, next to your profile." },
-  { tag: "speed", title: "Tokens per second", body: "Each answer shows its speed so you can tell which model or setting is slow." },
-  { tag: "updates", title: "Updates from the repo", body: "Sabaguy reads the installer folder at github.com/M3MzEXE/sabaguy and installs the newest version for you." },
+  { tag: "speech", title: "Local speech models", body: "Whisper and Moonshine run on your machine for live captions, and Kokoro voices speak replies - EN, PT, FR, ES, JA and more. Manage them in the new Speech settings." },
+  { tag: "call", title: "Conversational mic", body: "The mic stays open across rounds: each utterance is sent after you pause, then listening resumes. Voice and language are remembered between calls." },
+  { tag: "call", title: "Fast voice turns", body: "Reasoning is forced off during calls, and the agent knows it is on a call with camera frames." },
+  { tag: "canvas", title: "Canvas tools", body: "write_canvas and write_overlay are always available so the agent can build interactive canvases and reactive camera overlays." },
+  { tag: "chat", title: "Speak when finished", body: "Replies are spoken once complete, with the caption following each spoken word." },
+  { tag: "reliability", title: "One turn per thread", body: "No more overlapping runs: a second send waits, and history that a cancelled turn left broken is repaired automatically." },
+  { tag: "mcp", title: "MCP, properly", body: "Protocol negotiation, real tool schemas, pagination, graceful shutdown, per-server headers, and hot connect with no restart." },
+  { tag: "agent", title: "Smarter after each turn", body: "Optional auto thread titles and memory extraction (off by default), and a self-review of code changes before it answers." },
+  { tag: "safety", title: "Safer by default", body: "File tools are sandboxed to the project folder on new installs, installers are filename-sanitized, and only one instance can run." },
+  { tag: "ui", title: "Thread polish", body: "Permission queue, background-thread status, stick-to-bottom chat, IME-safe Enter, Ctrl+K palette, drag-and-drop and paste attachments." },
 ];
 
 export function WhatsNew() {
@@ -34,7 +29,7 @@ export function WhatsNew() {
     <div className="permission-backdrop">
       <div className="onboarding-card" style={{ maxWidth: 640 }}>
         <div className="brand-sub" style={{ marginBottom: 8 }}>what's new</div>
-        <h1 style={{ fontSize: 26, marginBottom: 4 }}>Sabaguy 2.2</h1>
+        <h1 style={{ fontSize: 26, marginBottom: 4 }}>Sabaguy 2.5</h1>
         <p style={{ color: "var(--ink-soft)", marginTop: 0 }}>
           The deep-work update: a real browser, sub-agents, project workspaces, and a quieter
           harness that only plans when it needs to.

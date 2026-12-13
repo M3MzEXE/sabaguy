@@ -351,6 +351,16 @@ impl MemoryStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Clear a task's thread link (used when its conversation is deleted).
+    pub fn detach_task(&self, id: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE scheduled_tasks SET conversation = '' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_task(&self, id: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;

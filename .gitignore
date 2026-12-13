@@ -16,3 +16,8 @@ sabaguy.toml
 .idea/
 Thumbs.db
 .DS_Store
+# speech/media model weights (downloaded at runtime through the model manager)
+public/runntime-models/
+public/kokoro/onnx-community/
+public/mediapipe/models/
+public/ort/

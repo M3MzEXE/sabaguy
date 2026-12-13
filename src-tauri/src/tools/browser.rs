@@ -15,12 +15,15 @@ struct Session {
     tab: Arc<Tab>,
 }
 
-#[derive(Default)]
 pub struct BrowserState {
     inner: Mutex<Option<Session>>,
     /// Show the browser window so the user can take over.
     headed: Mutex<bool>,
+    last_used: Mutex<std::time::Instant>,
 }
+
+/// Close the browser after this long without use.
+const IDLE_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Find a Chromium-based browser. Edge ships with Windows, so it is the
 /// reliable fallback when Chrome is absent.
@@ -51,7 +54,11 @@ pub fn find_browser_executable() -> Option<PathBuf> {
 
 impl BrowserState {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(None),
+            headed: Mutex::new(false),
+            last_used: Mutex::new(std::time::Instant::now()),
+        }
     }
 
     pub fn is_headed(&self) -> bool {
@@ -71,14 +78,21 @@ impl BrowserState {
     /// Run an action against the shared tab. A crashed or closed browser leaves
     /// a dead CDP connection, so one automatic relaunch is attempted.
     fn with_tab<T>(&self, f: impl Fn(&Tab) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        match self.with_tab_once(&f) {
+        if self.has_session() && self.last_used.lock().elapsed() > IDLE_SHUTDOWN {
+            *self.inner.lock() = None;
+        }
+        let result = match self.with_tab_once(&f) {
             Ok(value) => Ok(value),
             Err(first) => {
                 *self.inner.lock() = None;
                 self.with_tab_once(&f)
                     .map_err(|second| anyhow::anyhow!("{first} (after relaunch: {second})"))
             }
+        };
+        if result.is_ok() {
+            *self.last_used.lock() = std::time::Instant::now();
         }
+        result
     }
 
     fn with_tab_once<T>(&self, f: &impl Fn(&Tab) -> anyhow::Result<T>) -> anyhow::Result<T> {
@@ -103,6 +117,9 @@ impl BrowserState {
             *guard = Some(Session { _browser: browser, tab });
         }
         let session = guard.as_ref().expect("session exists");
+        let _ = session
+            .tab
+            .set_default_timeout(std::time::Duration::from_secs(30));
         f(&session.tab)
     }
 

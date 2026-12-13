@@ -71,6 +71,7 @@ impl ComputerState {
         preview: &str,
         mode: PermissionMode,
         allowlist: &[String],
+        timeout_secs: u64,
     ) -> bool {
         match mode {
             PermissionMode::Deny => false,
@@ -84,7 +85,7 @@ impl ComputerState {
                     conversation,
                     json!({ "id": id, "kind": kind, "preview": preview }),
                 );
-                match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+                match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs.clamp(10, 3600)), rx).await {
                     Ok(Ok(approved)) => approved,
                     _ => {
                         self.inner.lock().pending.remove(&id);
@@ -99,11 +100,22 @@ impl ComputerState {
 pub fn capture_screenshot(save_dir: Option<&str>) -> anyhow::Result<ScreenshotInfo> {
     let screens = screenshots::Screen::all()
         .map_err(|e| anyhow::anyhow!("failed to enumerate displays: {e}"))?;
-    let first = screens
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no display found"))?;
-    let image = first
+    // Capture the display under the cursor; fall back to the first one.
+    let cursor_screen = enigo::Enigo::new(&enigo::Settings::default())
+        .ok()
+        .and_then(|enigo| {
+            use enigo::Mouse;
+            enigo.location().ok()
+        })
+        .and_then(|(x, y)| screenshots::Screen::from_point(x, y).ok());
+    let screen = match cursor_screen {
+        Some(s) => s,
+        None => screens
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no display found"))?,
+    };
+    let image = screen
         .capture()
         .map_err(|e| anyhow::anyhow!("screen capture failed: {e}"))?;
     let width = image.width();

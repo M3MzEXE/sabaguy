@@ -93,7 +93,22 @@ pub fn start(state: Arc<AppState>) {
                 match state.store.due_tasks(&now) {
                     Ok(due) => {
                         for task in due {
-                            handle_due(&state, task, &cfg).await;
+                            // Advance the schedule immediately so the next tick
+                            // cannot fire the same task twice.
+                            let next = next_run(&task.schedule, Local::now())
+                                .map(|d| d.to_rfc3339());
+                            let _ = state.store.update_task_run(
+                                task.id,
+                                &Utc::now().to_rfc3339(),
+                                next.as_deref(),
+                            );
+                            // Each task runs on its own so a long turn can't
+                            // stall the scheduler or other tasks.
+                            let state = state.clone();
+                            let cfg = cfg.clone();
+                            tauri::async_runtime::spawn(async move {
+                                handle_due(&state, task, &cfg).await;
+                            });
                         }
                     }
                     Err(e) => eprintln!("scheduler: {e}"),
@@ -106,12 +121,6 @@ pub fn start(state: Arc<AppState>) {
 }
 
 async fn handle_due(state: &Arc<AppState>, task: ScheduledTask, cfg: &ProactiveConfig) {
-    let now = Utc::now();
-    let next = next_run(&task.schedule, Local::now()).map(|d| d.to_rfc3339());
-    let _ = state
-        .store
-        .update_task_run(task.id, &now.to_rfc3339(), next.as_deref());
-
     state.bus.emit(HarnessEvent::new(
         "scheduled",
         json!({ "task": task, "autoRun": cfg.auto_run }),
@@ -121,7 +130,18 @@ async fn handle_due(state: &Arc<AppState>, task: ScheduledTask, cfg: &ProactiveC
         return;
     }
 
+    // If the thread was deleted, start a fresh one instead of resurrecting it.
     let mut conversation = task.conversation.clone();
+    if !conversation.is_empty() {
+        let exists = state
+            .store
+            .list_conversations()
+            .map(|list| list.iter().any(|c| c.id == conversation))
+            .unwrap_or(false);
+        if !exists {
+            conversation = String::new();
+        }
+    }
     if conversation.is_empty() {
         conversation = match state
             .store
@@ -147,6 +167,7 @@ async fn handle_due(state: &Arc<AppState>, task: ScheduledTask, cfg: &ProactiveC
         thinking: None,
         force_plan: false,
         audio: Vec::new(),
+        call: false,
     };
     if let Err(e) = state.orchestrator.run_turn(state.clone(), request).await {
         eprintln!("scheduler: task '{}' failed: {e}", task.title);

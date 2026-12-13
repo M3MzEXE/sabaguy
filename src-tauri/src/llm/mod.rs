@@ -29,6 +29,8 @@ pub struct Completion {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     #[serde(default)]
+    pub usage: Option<Value>,
+    #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -193,15 +195,14 @@ impl LlmClient for HttpLlmClient {
             "model": model,
             "messages": messages,
             "stream": true,
+            "stream_options": { "include_usage": true },
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         });
-        // Reasoning parameters are an OpenRouter extension; local servers may
-        // reject unknown keys.
+        // Sent as given: callers only set this when they mean it (e.g. a
+        // zero reasoning budget during voice calls).
         if let Some(reasoning) = reasoning {
-            if self.kind == ProviderKind::OpenRouter {
-                body["reasoning"] = reasoning;
-            }
+            body["reasoning"] = reasoning;
         }
         if !tools.is_empty() {
             body["tools"] = Value::Array(
@@ -242,21 +243,21 @@ impl LlmClient for HttpLlmClient {
 
         let mut acc = Completion { model: Some(model.to_string()), ..Default::default() };
         let mut calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
-        let mut buf = String::new();
+        let mut parser = SseParser::default();
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| LlmError::retryable(format!("stream error: {e}")))?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let line: String = buf.drain(..=pos).collect();
-                let line = line.trim();
+            for line in parser.push(&chunk) {
                 let Some(payload) = line.strip_prefix("data:") else { continue };
                 let payload = payload.trim();
                 if payload == "[DONE]" {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(payload) else { continue };
+                if v["usage"].is_object() {
+                    acc.usage = Some(v["usage"].clone());
+                }
                 let choice = &v["choices"][0];
                 if let Some(delta) = choice["delta"]["content"].as_str() {
                     if !delta.is_empty() {
@@ -335,4 +336,49 @@ pub fn category_for_turn(has_tools: bool, wants_vision: bool, explicit: Option<M
 
 pub fn client_for(kind: ProviderKind, cfg: &AppConfig) -> HttpLlmClient {
     HttpLlmClient::from_config(kind, cfg)
+}
+
+/// Splits an SSE byte stream into complete lines without corrupting UTF-8
+/// characters that arrive split across network chunks.
+#[derive(Default)]
+pub struct SseParser {
+    buf: Vec<u8>,
+}
+
+impl SseParser {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let rest = self.buf.split_off(pos + 1);
+            let line_bytes = std::mem::replace(&mut self.buf, rest);
+            lines.push(String::from_utf8_lossy(&line_bytes).trim().to_string());
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_handles_split_utf8() {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"h\u{e9}llo\"}}]}\n";
+        let bytes = text.as_bytes();
+        let split = text.find('\u{e9}').unwrap();
+        let mut parser = SseParser::default();
+        // Split inside the two-byte é sequence.
+        let mut lines = parser.push(&bytes[..split + 1]);
+        lines.extend(parser.push(&bytes[split + 1..]));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("h\u{e9}llo"), "got: {}", lines[0]);
+    }
+
+    #[test]
+    fn sse_parser_batches_multiple_lines() {
+        let mut parser = SseParser::default();
+        let lines = parser.push(b"data: a\n\ndata: b\n");
+        assert_eq!(lines, vec!["data: a".to_string(), String::new(), "data: b".to_string()]);
+    }
 }

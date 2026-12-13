@@ -22,12 +22,15 @@ pub struct McpHost {
     servers: RwLock<HashMap<String, std::sync::Arc<tokio::sync::Mutex<McpClient>>>>,
     status: RwLock<HashMap<String, ServerStatus>>,
     configs: RwLock<Vec<McpServerConfig>>,
+    /// server -> tool -> input schema, so the model sees real parameters.
+    schemas: RwLock<HashMap<String, HashMap<String, Value>>>,
 }
 
 struct McpTool {
     full: String,
     server: String,
     tool: String,
+    schema: Value,
     state: std::sync::Arc<crate::AppState>,
 }
 
@@ -39,7 +42,11 @@ impl crate::harness::registry::Tool for McpTool {
         "Tool provided by an MCP server"
     }
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "additionalProperties": true })
+        if self.schema.is_object() {
+            self.schema.clone()
+        } else {
+            json!({ "type": "object", "additionalProperties": true })
+        }
     }
     fn run<'a>(
         &'a self,
@@ -80,6 +87,7 @@ impl McpHost {
             servers: RwLock::new(HashMap::new()),
             status: RwLock::new(status),
             configs: RwLock::new(configs),
+            schemas: RwLock::new(HashMap::new()),
         }
     }
 
@@ -110,6 +118,12 @@ impl McpHost {
         match McpClient::connect(&cfg).await {
             Ok(client) => {
                 let tools: Vec<String> = client.tools.iter().map(|t| t.name.clone()).collect();
+                let schemas: HashMap<String, Value> = client
+                    .tools
+                    .iter()
+                    .map(|t| (t.name.clone(), t.input_schema.clone()))
+                    .collect();
+                self.schemas.write().insert(name.to_string(), schemas);
                 let transport = cfg.transport.clone();
                 self.servers
                     .write()
@@ -133,7 +147,14 @@ impl McpHost {
         }
     }
 
-    pub async fn disconnect(&self, name: &str) {
+    pub async fn disconnect(&self, name: &str, registry: &ToolRegistry) {
+        // Remove this server's tools so a disconnected server leaves nothing behind.
+        if let Some(status) = self.status.read().get(name) {
+            for tool in &status.tools {
+                registry.unregister(&format!("mcp__{name}__{tool}"));
+            }
+        }
+        self.schemas.write().remove(name);
         let client = self.servers.write().remove(name);
         if let Some(client) = client {
             if let Some(mutex) = std::sync::Arc::into_inner(client) {
@@ -146,10 +167,10 @@ impl McpHost {
         });
     }
 
-    pub async fn disconnect_all(&self) {
+    pub async fn disconnect_all(&self, registry: &ToolRegistry) {
         let names: Vec<String> = self.servers.read().keys().cloned().collect();
         for n in names {
-            self.disconnect(&n).await;
+            self.disconnect(&n, registry).await;
         }
     }
 
@@ -161,29 +182,37 @@ impl McpHost {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server}' is not connected"))?;
         let mut guard = client.lock().await;
-        guard.call_tool(tool, args).await
+        let result = guard.call_tool(tool, args).await;
+        if let Err(e) = &result {
+            let message = e.to_string();
+            self.set_status(server, |s| s.error = Some(message));
+        }
+        result
     }
 
     /// Register every connected server's tools into the harness registry as
     /// `mcp__<server>__<tool>`.
     pub fn register_tools(&self, registry: &ToolRegistry, state: std::sync::Arc<crate::AppState>) {
-        let servers = self.servers.read();
         let statuses = self.status.read();
-        for (name, _client) in servers.iter() {
-            let tools = statuses
-                .get(name)
-                .map(|s| s.tools.clone())
-                .unwrap_or_default();
-            for tool in tools {
+        let schemas = self.schemas.read();
+        for (name, status) in statuses.iter() {
+            if !status.connected {
+                continue;
+            }
+            for tool in &status.tools {
                 let server = name.clone();
-                let tool_name = tool.clone();
                 let full = format!("mcp__{server}__{tool}");
-                let state = state.clone();
+                let schema = schemas
+                    .get(name)
+                    .and_then(|m| m.get(tool))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 registry.register(std::sync::Arc::new(McpTool {
                     full,
                     server,
-                    tool: tool_name,
-                    state,
+                    tool: tool.clone(),
+                    schema,
+                    state: state.clone(),
                 }));
             }
         }

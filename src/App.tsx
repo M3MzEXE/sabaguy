@@ -17,6 +17,7 @@ import { ToolsView } from "./components/ToolsView";
 import { MemoryView } from "./components/MemoryView";
 import { SettingsView } from "./components/SettingsView";
 import { ArtifactsView } from "./components/ArtifactsView";
+import { CallView } from "./components/CallView";
 import { TasksView } from "./components/TasksView";
 import { FilesView } from "./components/FilesView";
 import { Onboarding } from "./components/Onboarding";
@@ -45,21 +46,29 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [steps, setSteps] = useState<PlanStepState[]>([]);
   const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
-  const [permission, setPermission] = useState<PermissionRequest | null>(null);
+  const [permissions, setPermissions] = useState<PermissionRequest[]>([]);
+  const permission = permissions[0] ?? null;
   const [runState, setRunState] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [draftMessage, setDraftMessage] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const [backgroundRunning, setBackgroundRunning] = useState(0);
   const [stats, setStats] = useState<{ tokensPerSec: number; model: string } | null>(null);
   const [terminalLine, setTerminalLine] = useState<string | null>(null);
   const [browserThumb, setBrowserThumb] = useState<string | null>(null);
   const [browserActive, setBrowserActive] = useState(false);
   const [paused, setPaused] = useState(false);
   const [headed, setHeaded] = useState(false);
+  const [callOpen, setCallOpen] = useState(false);
   const activeRef = useRef<string>("");
+  const tokenBufferRef = useRef("");
+  const flushScheduledRef = useRef(false);
 
   activeRef.current = conversationId;
 
@@ -73,6 +82,7 @@ export default function App() {
     setSteps([]);
     setToolActivity([]);
     setRunState(null);
+    setStats(null);
     setMessages(id ? await api.loadConversation(id) : []);
   }, []);
 
@@ -88,25 +98,74 @@ export default function App() {
 
   const handleEvent = useCallback(
     (e: HarnessEvent) => {
+      const flushTokens = () => {
+        const buffered = tokenBufferRef.current;
+        tokenBufferRef.current = "";
+        if (!buffered) return;
+        setLive((prev) => {
+          const last = prev[prev.length - 1];
+          if (last?.type === "text") {
+            return [...prev.slice(0, -1), { type: "text", text: last.text + buffered }];
+          }
+          return [...prev, { type: "text", text: buffered }];
+        });
+      };
+
+      // These matter no matter which thread is open.
+      if (e.kind === "permission") {
+        setPermissions((prev) => [...prev, e.data.request as PermissionRequest]);
+        return;
+      }
+      if (e.kind === "memory") {
+        const saved = (e.data.saved as string[] | undefined) ?? [];
+        if (saved.length > 0) setToast(`Remembered: ${saved.join(" · ")}`);
+        return;
+      }
+      if (e.kind === "scheduled") {
+        const task = e.data.task as { title?: string } | undefined;
+        setToast(`Scheduled task fired: ${task?.title ?? "task"}`);
+        refreshConversations();
+        return;
+      }
+
       const conv = String(e.data.conversation ?? "");
-      if (conv && conv !== activeRef.current) return;
+      if (conv && conv !== activeRef.current) {
+        // Background thread: surface progress without touching the open thread.
+        if (e.kind === "run_state") {
+          const state = String(e.data.state ?? "");
+          if (state === "started") setBackgroundRunning((n) => n + 1);
+          if (state === "finished" || state === "cancelled" || state === "error") {
+            setBackgroundRunning((n) => Math.max(0, n - 1));
+            setToast(
+              state === "error"
+                ? "A background thread hit an error"
+                : "A background thread finished"
+            );
+            refreshConversations();
+          }
+        }
+        if (e.kind === "error") setToast(`Background error: ${String(e.data.message ?? "")}`);
+        return;
+      }
       switch (e.kind) {
-        case "token":
-          setLive((prev) => {
-            const delta = String(e.data.delta ?? "");
-            const last = prev[prev.length - 1];
-            if (last?.type === "text") {
-              return [...prev.slice(0, -1), { type: "text", text: last.text + delta }];
-            }
-            return [...prev, { type: "text", text: delta }];
-          });
+        case "token": {
+          tokenBufferRef.current += String(e.data.delta ?? "");
+          if (!flushScheduledRef.current) {
+            flushScheduledRef.current = true;
+            requestAnimationFrame(() => {
+              flushScheduledRef.current = false;
+              flushTokens();
+            });
+          }
           break;
+        }
         case "run_state": {
           const state = String(e.data.state ?? "");
           setRunState(state === "started" ? "running" : state);
           if (state === "started") {
             setRunning(true);
             setLive([]);
+            tokenBufferRef.current = "";
             setSteps([]);
             setToolActivity([]);
           }
@@ -117,7 +176,7 @@ export default function App() {
             if (detail?.tokensPerSec !== undefined) {
               setStats({
                 tokensPerSec: Number(detail.tokensPerSec),
-                model: String(detail.model ?? ""),
+                model: String(detail.modelLabel ?? detail.model ?? ""),
               });
             }
             setTimeout(async () => {
@@ -143,6 +202,7 @@ export default function App() {
           });
           break;
         case "tool": {
+          flushTokens();
           const name = String(e.data.name ?? "");
           if (name.startsWith("browser_")) setBrowserActive(true);
           const phase = String(e.data.phase ?? "");
@@ -166,15 +226,6 @@ export default function App() {
         case "computer":
           setTerminalLine(String(e.data.line ?? ""));
           break;
-        case "permission":
-          setPermission(e.data.request as PermissionRequest);
-          break;
-        case "scheduled": {
-          const task = e.data.task as { title?: string } | undefined;
-          setToast(`Scheduled task fired: ${task?.title ?? "task"}`);
-          refreshConversations();
-          break;
-        }
         case "error":
           setRunning(false);
           break;
@@ -214,7 +265,8 @@ export default function App() {
     images: string[],
     audio: string[],
     thinking: string | null,
-    forcePlan: boolean
+    forcePlan: boolean,
+    call = false
   ) => {
     let conv = conversationId;
     if (!conv) {
@@ -236,7 +288,7 @@ export default function App() {
     setRunning(true);
     setRunState("running");
     try {
-      await api.sendMessage({ conversation: conv, text, model, images, audio, thinking, forcePlan });
+      await api.sendMessage({ conversation: conv, text, model, images, audio, thinking, forcePlan, call });
     } catch (e) {
       setRunning(false);
       setRunState("error");
@@ -304,16 +356,18 @@ export default function App() {
   };
 
   const respondPermission = async (approved: boolean) => {
-    if (!permission) return;
-    await api.computerRespond(permission.id, approved);
-    setPermission(null);
+    const current = permissions[0];
+    if (!current) return;
+    await api.computerRespond(current.id, approved);
+    setPermissions((prev) => prev.slice(1));
   };
 
   const abort = async () => {
     await api.computerAbort();
-    if (permission) {
-      await api.computerRespond(permission.id, false);
-      setPermission(null);
+    const current = permissions[0];
+    if (current) {
+      await api.computerRespond(current.id, false);
+      setPermissions((prev) => prev.slice(1));
     }
   };
 
@@ -325,6 +379,11 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteQuery("");
+        setPaletteOpen((v) => !v);
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         newChat();
@@ -425,13 +484,22 @@ export default function App() {
                     </button>
                     <button
                       className="ghost"
-                      title="Delete"
+                      title={confirmDeleteId === c.id ? "Click again to delete" : "Delete"}
                       onClick={(e) => {
                         e.stopPropagation();
-                        deleteConversation(c.id);
+                        if (confirmDeleteId === c.id) {
+                          deleteConversation(c.id);
+                          setConfirmDeleteId(null);
+                        } else {
+                          setConfirmDeleteId(c.id);
+                          setTimeout(
+                            () => setConfirmDeleteId((v) => (v === c.id ? null : v)),
+                            3000
+                          );
+                        }
                       }}
                     >
-                      ×
+                      {confirmDeleteId === c.id ? "!" : "×"}
                     </button>
                   </span>
                 </>
@@ -440,7 +508,7 @@ export default function App() {
           ))}
         </div>
         <div className="sidebar-foot">
-          <span>ctrl+n new · ctrl+\ panel · v2.2</span>
+          <span>ctrl+n new · ctrl+\ panel · v2.5</span>
         </div>
       </aside>
 
@@ -448,7 +516,10 @@ export default function App() {
         <div className="main-head">
           <h1>{headerTitle}</h1>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span className="head-meta">{running ? "working" : "ready"}</span>
+            <span className="head-meta">
+              {running ? "working" : "ready"}
+              {backgroundRunning > 0 ? ` · ${backgroundRunning} in background` : ""}
+            </span>
             <button className="panel-toggle" onClick={() => setPanelOpen((v) => !v)}>
               {panelOpen ? "Hide panel" : "Show panel"}
             </button>
@@ -464,6 +535,7 @@ export default function App() {
         >
           {view === "chat" && (
             <ChatView
+              conversationId={conversationId}
               messages={messages}
               live={live}
               running={running}
@@ -472,6 +544,7 @@ export default function App() {
               onDraftConsumed={() => setDraftMessage("")}
               onSend={send}
               onCancel={cancel}
+              onCall={() => setCallOpen(true)}
               onRegenerate={regenerate}
               onEditMessage={editMessage}
               onReact={react}
@@ -519,6 +592,60 @@ export default function App() {
           onRespond={respondPermission}
           onAbort={abort}
       />
+
+      {callOpen && (
+        <CallView
+          conversationId={conversationId}
+          live={live}
+          messages={messages}
+          running={running}
+          onSend={(text, images, audio) =>
+            send(text || "(voice message)", null, images, audio, null, false, true)
+          }
+          onClose={() => setCallOpen(false)}
+        />
+      )}
+
+      {paletteOpen && (
+        <div className="permission-backdrop" onClick={() => setPaletteOpen(false)}>
+          <div className="palette" onClick={(e) => e.stopPropagation()}>
+            <input
+              autoFocus
+              placeholder="Jump to a view or run an action…"
+              value={paletteQuery}
+              onChange={(e) => setPaletteQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setPaletteOpen(false);
+              }}
+            />
+            {NAV.filter((n) => n.label.toLowerCase().includes(paletteQuery.toLowerCase())).map(
+              (n) => (
+                <button
+                  key={n.id}
+                  className="palette-item"
+                  onClick={() => {
+                    setView(n.id);
+                    setPaletteOpen(false);
+                  }}
+                >
+                  <span className="mono faint">{n.glyph}</span> {n.label}
+                </button>
+              )
+            )}
+            {"new chat".includes(paletteQuery.toLowerCase()) && (
+              <button
+                className="palette-item"
+                onClick={() => {
+                  newChat();
+                  setPaletteOpen(false);
+                }}
+              >
+                <span className="mono faint">+</span> New chat
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {toast && <div className="toast">{toast}</div>}
       <Onboarding />

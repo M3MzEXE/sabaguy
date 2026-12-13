@@ -4,7 +4,9 @@ pub mod config;
 pub mod events;
 pub mod harness;
 pub mod llm;
+pub mod logs;
 pub mod mcp;
+pub mod models;
 pub mod profile;
 pub mod scheduler;
 pub mod skills;
@@ -67,8 +69,18 @@ pub fn run() {
     let data_dir = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("sabaguy");
+    let protocol_root = data_dir.join("models");
 
     tauri::Builder::default()
+        // Model files on disk are served to the WebView as model:// (http://model.localhost).
+        .register_uri_scheme_protocol(models::PROTOCOL, move |_app, request| {
+            model_protocol_response(&protocol_root, request.uri().path())
+        })
+        // A second launch (e.g. autostart plus a manual start) focuses this instance
+        // instead of running a second scheduler on the same database.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main(app);
+        }))
         .setup(move |app| {
             use tauri::Manager;
 
@@ -121,9 +133,14 @@ pub fn run() {
             commands::task_create,
             commands::task_delete,
             commands::task_toggle,
+            commands::thread_workspace,
             commands::files_list,
             commands::files_read,
             commands::files_write,
+            commands::files_media,
+            commands::models_list,
+            commands::model_download,
+            commands::model_delete,
             commands::git_status,
             commands::git_diff,
             commands::git_log,
@@ -153,9 +170,37 @@ pub fn run() {
             commands::get_startup,
             commands::set_startup,
             commands::app_version,
+            commands::open_logs,
+            commands::openrouter_models,
         ])
         .run(tauri::generate_context!())
         .expect("error while running sabaguy");
+}
+
+fn model_protocol_response(
+    root: &std::path::Path,
+    path: &str,
+) -> tauri::http::Response<std::borrow::Cow<'static, [u8]>> {
+    use std::borrow::Cow;
+    let response = |status: u16| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Access-Control-Allow-Origin", "*")
+    };
+    let Some(file) = models::safe_join(root, path).filter(|p| p.is_file()) else {
+        return response(404)
+            .body(Cow::Borrowed(&b"not found"[..]))
+            .expect("valid response");
+    };
+    match std::fs::read(&file) {
+        Ok(bytes) => response(200)
+            .header("Content-Type", models::mime_for(&file))
+            .body(Cow::Owned(bytes))
+            .expect("valid response"),
+        Err(e) => response(500)
+            .body(Cow::Owned(e.to_string().into_bytes()))
+            .expect("valid response"),
+    }
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {

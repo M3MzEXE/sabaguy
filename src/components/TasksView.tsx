@@ -19,7 +19,7 @@ function describe(schedule: TaskSchedule): string {
 }
 
 const PRESETS = [
-  { label: "Daily overview", title: "Daily overview", prompt: "Give me my daily overview: today's priorities, anything scheduled, and one suggestion.", kind: "daily", time: "08:30" },
+  { label: "Daily overview", title: "Daily overview", prompt: "Give me my daily overview: check my profile reminders, list today's scheduled tasks, summarize active threads, and suggest 3 priorities. Keep it short.", kind: "daily", time: "08:30" },
   { label: "Weekly review", title: "Weekly review", prompt: "Summarize my week and suggest next week's focus.", kind: "weekly", weekday: 0, time: "18:00" },
   { label: "Hourly check", title: "Hourly check", prompt: "Check for anything that needs my attention right now.", kind: "interval", minutes: 60 },
 ];
@@ -43,7 +43,7 @@ export function TasksView() {
       setData(
         await api.taskCreate({
           kind,
-          at,
+          at: at ? new Date(at).toISOString() : "",
           time,
           weekday,
           minutes,
@@ -108,7 +108,7 @@ export function TasksView() {
           </div>
           {kind === "once" && (
             <Field label="When (local time)">
-              <input type="datetime-local" value={at} onChange={(e) => setAt(new Date(e.target.value).toISOString())} />
+              <input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} />
             </Field>
           )}
           {(kind === "daily" || kind === "weekly") && (

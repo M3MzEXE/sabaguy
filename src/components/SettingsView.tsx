@@ -6,10 +6,12 @@ import {
   type McpServerConfig,
   type Routing,
   type SettingsView as SettingsData,
+  type OpenRouterModel,
   type UpdateInfo,
 } from "../api";
 import { useAsync } from "../hooks";
 import { Chip, Field, Notice, Section } from "./ui";
+import { SpeechModels } from "./SpeechModels";
 
 const CATEGORIES: Category[] = ["chat", "coding", "vision", "fast", "agentic"];
 
@@ -21,17 +23,29 @@ const CATEGORY_HELP: Record<Category, string> = {
   agentic: "Tool calling and multi-step tasks.",
 };
 
-type Tab = "models" | "routing" | "web" | "agent" | "computer" | "mcp" | "about";
+type Tab = "models" | "routing" | "speech" | "web" | "agent" | "computer" | "mcp" | "about";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "models", label: "Models" },
   { id: "routing", label: "Routing" },
+  { id: "speech", label: "Speech" },
   { id: "web", label: "Web" },
   { id: "agent", label: "Agent" },
   { id: "computer", label: "Computer" },
   { id: "mcp", label: "MCP" },
   { id: "about", label: "About" },
 ];
+
+function parsePairs(text: string, separator: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const index = trimmed.indexOf(separator);
+    if (index > 0) out[trimmed.slice(0, index).trim()] = trimmed.slice(index + 1).trim();
+  }
+  return out;
+}
 
 const emptyMcpServer = (): McpServerConfig => ({
   name: "new-server",
@@ -62,6 +76,7 @@ export function SettingsView() {
   const [lmBusy, setLmBusy] = useState<string | null>(null);
   const [lmOutput, setLmOutput] = useState<string | null>(null);
   const [downloadName, setDownloadName] = useState("");
+  const [orModels, setOrModels] = useState<OpenRouterModel[]>([]);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -109,7 +124,12 @@ export function SettingsView() {
   const loadModels = async () => {
     setModelBusy(true);
     try {
-      setModels(await api.listModels());
+      const [remote, meta] = await Promise.all([
+        api.listModels(),
+        api.openrouterModels().catch(() => [] as OpenRouterModel[]),
+      ]);
+      setModels(remote);
+      setOrModels(meta);
     } finally {
       setModelBusy(false);
     }
@@ -142,7 +162,15 @@ export function SettingsView() {
   ).sort();
 
   const capabilityHint = (value: string): { label: string; tone?: "accent" | "sage" | "danger" } | null => {
-    if (!value.startsWith("lmstudio:")) return null;
+    if (!value.startsWith("lmstudio:")) {
+      const meta = orModels.find((m) => m.id === value);
+      if (!meta) return null;
+      const bits: string[] = [];
+      if (meta.inputModalities?.includes("image")) bits.push("vision");
+      if (meta.supportedParameters?.includes("tools")) bits.push("tools");
+      if (meta.supportedParameters?.includes("reasoning")) bits.push("reasoning");
+      return bits.length > 0 ? { label: bits.join(" · "), tone: "accent" } : null;
+    }
     const id = value.slice("lmstudio:".length);
     const m = (lmModels ?? []).find((x) => x.id === id);
     if (!m) return null;
@@ -508,6 +536,8 @@ export function SettingsView() {
         </Section>
       )}
 
+      {tab === "speech" && <SpeechModels />}
+
       {tab === "web" && (
         <Section title="Web" meta="search · scrape">
           <div className="field-row">
@@ -702,6 +732,26 @@ export function SettingsView() {
               }
             />
           </Field>
+          <label className="toggle" style={{ marginBottom: 8 }}>
+            <input
+              type="checkbox"
+              checked={draft.agent.auto_title}
+              onChange={(e) =>
+                setDraft({ ...draft, agent: { ...draft.agent, auto_title: e.target.checked } })
+              }
+            />
+            Auto thread titles (extra model call per thread)
+          </label>
+          <label className="toggle" style={{ marginBottom: 12 }}>
+            <input
+              type="checkbox"
+              checked={draft.agent.auto_memory}
+              onChange={(e) =>
+                setDraft({ ...draft, agent: { ...draft.agent, auto_memory: e.target.checked } })
+              }
+            />
+            Auto memory extraction (extra model call per turn)
+          </label>
           <Field label="System prompt" help="Blank uses the built-in Sabaguy persona.">
             <textarea
               rows={4}
@@ -785,6 +835,11 @@ export function SettingsView() {
               }
             />
           </Field>
+          {draft.files.allowed_roots.length === 0 && (
+            <Notice>
+              File tools can currently reach the whole disk. Add roots above to sandbox them.
+            </Notice>
+          )}
           <button
             className="primary"
             onClick={() => save({ computer: draft.computer, files: draft.files })}
@@ -875,6 +930,27 @@ export function SettingsView() {
                       value={server.url ?? ""}
                       placeholder="https://example.com/mcp"
                       onChange={(e) => updateMcpServer(i, { url: e.target.value })}
+                    />
+                  </Field>
+                )}
+                {server.transport === "stdio" ? (
+                  <Field label="Environment" help="One KEY=VALUE per line.">
+                    <textarea
+                      rows={2}
+                      value={Object.entries(server.env).map(([k, v]) => `${k}=${v}`).join("\n")}
+                      onChange={(e) => updateMcpServer(i, { env: parsePairs(e.target.value, "=") })}
+                    />
+                  </Field>
+                ) : (
+                  <Field label="Headers" help="One Header: Value per line, e.g. Authorization: Bearer …">
+                    <textarea
+                      rows={2}
+                      value={Object.entries(server.headers ?? {})
+                        .map(([k, v]) => `${k}: ${v}`)
+                        .join("\n")}
+                      onChange={(e) =>
+                        updateMcpServer(i, { headers: parsePairs(e.target.value, ":") })
+                      }
                     />
                   </Field>
                 )}

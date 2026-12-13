@@ -70,28 +70,49 @@ impl Router {
         for model_ref in chain {
             let client = self.client(model_ref.provider);
             let mut emitted = false;
-            let mut token_cb = |delta: &str| {
-                if !delta.is_empty() {
-                    emitted = true;
-                    on_token(delta);
-                }
-            };
-            match client
-                .chat(&model_ref.model, messages, tools, reasoning.clone(), &mut token_cb)
-                .await {
-                Ok(done) => return Ok((done, model_ref)),
-                Err(err) => {
-                    if emitted {
-                        return Err(LlmError::fatal(format!(
-                            "{} ({}) failed mid-stream: {}",
-                            model_ref.model,
-                            model_ref.provider.label(),
-                            err.message
-                        )));
+            let mut last_error: Option<LlmError> = None;
+            // A rate-limited model gets two short retries before falling back.
+            for attempt in 0..3u32 {
+                let mut token_cb = |delta: &str| {
+                    if !delta.is_empty() {
+                        emitted = true;
+                        on_token(delta);
                     }
-                    errors.push(format!("{} ({}): {}", model_ref.model, model_ref.provider.label(), err.message));
-                    continue;
+                };
+                match client
+                    .chat(&model_ref.model, messages, tools, reasoning.clone(), &mut token_cb)
+                    .await
+                {
+                    Ok(done) => return Ok((done, model_ref)),
+                    Err(err) => {
+                        if emitted {
+                            return Err(LlmError::fatal(format!(
+                                "{} ({}) failed mid-stream: {}",
+                                model_ref.model,
+                                model_ref.provider.label(),
+                                err.message
+                            )));
+                        }
+                        let retryable = err.retryable;
+                        last_error = Some(err);
+                        if retryable && attempt < 2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                800 * (attempt as u64 + 1),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        break;
+                    }
                 }
+            }
+            if let Some(err) = last_error {
+                errors.push(format!(
+                    "{} ({}): {}",
+                    model_ref.model,
+                    model_ref.provider.label(),
+                    err.message
+                ));
             }
         }
 

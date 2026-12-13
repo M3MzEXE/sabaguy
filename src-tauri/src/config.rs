@@ -220,6 +220,10 @@ pub struct AgentConfig {
     pub compaction_reserve: usize,
     /// Default context window when a model has none configured.
     pub context_window_default: usize,
+    /// Extract durable facts into memory after each turn (extra model call).
+    pub auto_memory: bool,
+    /// Let the model rename threads after the first exchange (extra model call).
+    pub auto_title: bool,
 }
 
 impl Default for AgentConfig {
@@ -235,6 +239,8 @@ impl Default for AgentConfig {
             verify_command: String::new(),
             compaction_reserve: 4096,
             context_window_default: 32_000,
+            auto_memory: false,
+            auto_title: false,
         }
     }
 }
@@ -340,8 +346,12 @@ pub struct McpServerConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Environment for stdio servers.
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// HTTP headers for remote servers (e.g. Authorization).
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default = "default_true")]
@@ -421,7 +431,11 @@ pub fn load_or_create(path: &Path) -> anyhow::Result<AppConfig> {
         let cfg: AppConfig = toml::from_str(&raw)?;
         return Ok(cfg);
     }
-    let cfg = AppConfig::default();
+    let mut cfg = AppConfig::default();
+    // New installs sandbox file tools to the app's project folder by default.
+    if let Some(parent) = path.parent() {
+        cfg.files.allowed_roots = vec![parent.join("projects").display().to_string()];
+    }
     save(path, &cfg)?;
     Ok(cfg)
 }

@@ -22,6 +22,7 @@ type S<'a> = State<'a, Arc<AppState>>;
 
 pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState>> {
     std::fs::create_dir_all(data_dir)?;
+    crate::logs::init(data_dir);
     let config_path = data_dir.join("sabaguy.toml");
     let cfg = config::load_or_create(&config_path)?;
 
@@ -440,7 +441,7 @@ pub async fn mcp_connect(state: S<'_>, name: String) -> Result<Vec<String>, Stri
 
 #[tauri::command]
 pub async fn mcp_disconnect(state: S<'_>, name: String) -> Result<(), String> {
-    state.mcp.disconnect(&name).await;
+    state.mcp.disconnect(&name, &state.registry).await;
     state
         .bus
         .emit(crate::events::HarnessEvent::new("tools_changed", json!({ "server": name })));
@@ -473,6 +474,7 @@ pub async fn computer_perform(
     action: crate::tools::computer::InputAction,
     conversation: String,
 ) -> Result<Value, String> {
+    state.computer.clear_abort();
     let cfg = state.config.read().clone();
     let preview = action.preview();
     let approved = state
@@ -484,6 +486,7 @@ pub async fn computer_perform(
             &preview,
             cfg.computer.permission,
             &cfg.computer.allowlist,
+            cfg.computer.confirm_timeout_secs,
         )
         .await;
     if !approved {
@@ -558,7 +561,14 @@ pub fn rename_conversation(state: S<'_>, id: String, title: String) -> Result<()
 
 #[tauri::command]
 pub fn delete_conversation(state: S<'_>, id: String) -> Result<(), String> {
-    state.store.delete_conversation(&id).map_err(|e| e.to_string())
+    state.store.delete_conversation(&id).map_err(|e| e.to_string())?;
+    // Don't leave scheduled tasks pointing at a deleted thread.
+    for task in state.store.list_tasks().unwrap_or_default() {
+        if task.conversation == id {
+            let _ = state.store.detach_task(task.id);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -595,6 +605,7 @@ pub fn edit_message(state: S<'_>, conversation: String, message_id: i64, text: S
             thinking: None,
             force_plan: false,
             audio: Vec::new(),
+            call: false,
         },
     );
     Ok(())
@@ -614,6 +625,7 @@ pub fn regenerate(state: S<'_>, conversation: String, model: Option<String>) -> 
             thinking: None,
             force_plan: false,
             audio: Vec::new(),
+            call: false,
         },
     );
     Ok(())
@@ -697,6 +709,14 @@ pub fn task_toggle(state: S<'_>, id: i64, enabled: bool) -> Result<Vec<crate::st
 // Files and git (UI-facing)
 // ---------------------------------------------------------------------------
 
+/// Absolute path of a thread's project workspace (created on demand).
+#[tauri::command]
+pub fn thread_workspace(state: S<'_>, conversation: String) -> Result<String, String> {
+    let root = crate::tools::files::workspace_root(&state.data_dir, &conversation);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    Ok(root.display().to_string())
+}
+
 #[tauri::command]
 pub fn files_list(state: S<'_>, path: String) -> Result<Vec<crate::tools::files::DirEntry>, String> {
     let cfg = state.config.read().files.clone();
@@ -762,8 +782,21 @@ pub async fn install_update(
     url: String,
     name: String,
 ) -> Result<(), String> {
+    // The filename comes from the network: keep only a basename with an
+    // installer extension so it can never write or run elsewhere.
+    let safe_name = std::path::Path::new(&name)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lower = safe_name.to_lowercase();
+    if !(lower.ends_with(".exe") || lower.ends_with(".msi")) {
+        return Err(format!("refusing to run unexpected installer name '{safe_name}'"));
+    }
+    if !url.starts_with("https://") {
+        return Err("installer URL must be https".into());
+    }
     let http = reqwest::Client::new();
-    let path = crate::update::download_installer(&http, &url, &name).await?;
+    let path = crate::update::download_installer(&http, &url, &safe_name).await?;
     std::process::Command::new(&path)
         .spawn()
         .map_err(|e| format!("could not start installer: {e}"))?;
@@ -793,9 +826,177 @@ pub fn set_startup(
     Ok(applied)
 }
 
+/// OpenRouter model metadata: context length, input modalities and the
+/// parameters each model supports. Used to pick models intelligently.
+#[tauri::command]
+pub async fn openrouter_models(state: S<'_>) -> Result<Value, String> {
+    let client = state.router.client(crate::llm::ProviderKind::OpenRouter);
+    let url = format!("{}/models", client.base_url);
+    let mut rb = reqwest::Client::new().get(&url);
+    if !client.api_key.is_empty() {
+        rb = rb.bearer_auth(&client.api_key);
+    }
+    let resp = rb.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("OpenRouter models: HTTP {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let out: Vec<Value> = v["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|m| {
+                    json!({
+                        "id": m["id"],
+                        "name": m["name"],
+                        "contextLength": m["context_length"],
+                        "inputModalities": m["architecture"]["input_modalities"],
+                        "supportedParameters": m["supported_parameters"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!(out))
+}
+
+/// Read a local image/video/audio file as a data URL so the call canvas can
+/// display media from the user's computer.
+#[tauri::command]
+pub fn files_media(state: S<'_>, path: String) -> Result<String, String> {
+    let cfg = state.config.read().files.clone();
+    let target = crate::tools::files::check_allowed(&cfg, std::path::Path::new(&path))
+        .map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&target).map_err(|e| e.to_string())?;
+    if meta.len() > 25 * 1024 * 1024 {
+        return Err("media file is larger than 25 MB".into());
+    }
+    let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        other => return Err(format!("unsupported media type '.{other}'")),
+    };
+    use base64::Engine;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFile {
+    pub path: String,
+    pub size: u64,
+}
+
+/// Files present in the local model store.
+#[tauri::command]
+pub fn models_list(state: S<'_>, prefix: String) -> Vec<ModelFile> {
+    let root = crate::models::models_dir(&state.data_dir);
+    crate::models::list_files(&root, &prefix)
+        .into_iter()
+        .map(|(path, size)| ModelFile { path, size })
+        .collect()
+}
+
+/// Install one model file, either from a URL (streamed with progress events)
+/// or from a copy embedded in the app binary.
+#[tauri::command]
+pub async fn model_download(
+    app: tauri::AppHandle,
+    state: S<'_>,
+    path: String,
+    url: Option<String>,
+    bundled: Option<String>,
+) -> Result<u64, String> {
+    use tauri::Emitter;
+    use tokio::io::AsyncWriteExt;
+
+    let root = crate::models::models_dir(&state.data_dir);
+    let target = crate::models::safe_join(&root, &path)
+        .ok_or_else(|| format!("invalid model path '{path}'"))?;
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(key) = bundled {
+        if let Some(asset) = app.asset_resolver().get(key.clone()) {
+            tokio::fs::write(&target, &asset.bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(asset.bytes.len() as u64);
+        }
+        // No bundled copy in this build (e.g. a fresh clone): fall through to the URL.
+    }
+
+    let url = url.ok_or("either url or bundled is required")?;
+    let mut resp = reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download returned HTTP {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let tmp = target.with_extension("part");
+    let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+    let mut received: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        received += chunk.len() as u64;
+        let _ = app.emit(
+            "model_progress",
+            json!({ "path": path, "received": received, "total": total }),
+        );
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    tokio::fs::rename(&tmp, &target)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(received)
+}
+
+#[tauri::command]
+pub fn model_delete(state: S<'_>, path: String) -> Result<(), String> {
+    let root = crate::models::models_dir(&state.data_dir);
+    let target = crate::models::safe_join(&root, &path)
+        .ok_or_else(|| format!("invalid model path '{path}'"))?;
+    std::fs::remove_file(&target).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn app_version() -> String {
     crate::update::CURRENT_VERSION.to_string()
+}
+
+/// Open the log file in Explorer so users can attach it to a bug report.
+#[tauri::command]
+pub fn open_logs() -> Result<(), String> {
+    let path = crate::logs::log_path().ok_or("log file is not available")?;
+    std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

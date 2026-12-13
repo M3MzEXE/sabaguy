@@ -8,6 +8,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::config::McpServerConfig;
 
+/// Newest protocol revision this client implements.
+pub const LATEST_PROTOCOL: &str = "2025-06-18";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolInfo {
@@ -22,12 +25,13 @@ pub struct McpClient {
     next_id: AtomicI64,
     pub tools: Vec<McpToolInfo>,
     pub instructions: String,
+    pub protocol_version: String,
 }
 
 enum Transport {
     Stdio {
         child: Child,
-        stdin: ChildStdin,
+        stdin: Option<ChildStdin>,
         stdout: BufReader<ChildStdout>,
     },
     Http {
@@ -35,6 +39,7 @@ enum Transport {
         url: String,
         headers: std::collections::HashMap<String, String>,
         session: Option<String>,
+        protocol: String,
     },
 }
 
@@ -49,13 +54,21 @@ impl McpClient {
                     );
                 }
                 let (program, prefix) = resolve_command(&cfg.command);
+                // Keep the server's stderr for diagnostics instead of discarding it.
+                let log_path = std::env::temp_dir().join(format!(
+                    "sabaguy-mcp-{}.log",
+                    cfg.name.replace(|c: char| !c.is_alphanumeric(), "-")
+                ));
+                let stderr = std::fs::File::create(&log_path)
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null());
                 let mut cmd = tokio::process::Command::new(&program);
                 cmd.args(&prefix)
                     .args(&cfg.args)
                     .envs(&cfg.env)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(stderr)
                     .kill_on_drop(true);
                 #[cfg(windows)]
                 {
@@ -70,7 +83,7 @@ impl McpClient {
                 })?;
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-                Transport::Stdio { child, stdin, stdout }
+                Transport::Stdio { child, stdin: Some(stdin), stdout }
             }
             "sse" | "http" | "streamable_http" => {
                 let url = cfg
@@ -78,15 +91,17 @@ impl McpClient {
                     .clone()
                     .filter(|u| !u.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("MCP server '{}' needs a url", cfg.name))?;
-                let mut headers = std::collections::HashMap::new();
-                for (k, v) in &cfg.env {
-                    headers.insert(k.clone(), v.clone());
+                let mut headers = cfg.headers.clone();
+                // 1.x configs stored HTTP headers in env; keep accepting them.
+                if headers.is_empty() {
+                    headers = cfg.env.clone();
                 }
                 Transport::Http {
                     http: reqwest::Client::new(),
                     url,
                     headers,
                     session: None,
+                    protocol: LATEST_PROTOCOL.to_string(),
                 }
             }
             other => anyhow::bail!("unsupported MCP transport '{other}'"),
@@ -98,18 +113,29 @@ impl McpClient {
             next_id: AtomicI64::new(1),
             tools: Vec::new(),
             instructions: String::new(),
+            protocol_version: LATEST_PROTOCOL.to_string(),
         };
 
         let init = client
             .request(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": LATEST_PROTOCOL,
                     "capabilities": { "roots": { "listChanged": false } },
-                    "clientInfo": { "name": "sabaguy", "version": "0.1.0" }
+                    "clientInfo": {
+                        "name": "sabaguy",
+                        "title": "Sabaguy",
+                        "version": crate::update::CURRENT_VERSION
+                    }
                 }),
             )
             .await?;
+        if let Some(version) = init["protocolVersion"].as_str() {
+            client.protocol_version = version.to_string();
+            if let Transport::Http { protocol, .. } = &mut client.transport {
+                *protocol = version.to_string();
+            }
+        }
         client.instructions = init["instructions"].as_str().unwrap_or_default().to_string();
         client.notify("notifications/initialized", json!({})).await?;
         client.refresh_tools().await?;
@@ -117,15 +143,27 @@ impl McpClient {
     }
 
     pub async fn refresh_tools(&mut self) -> anyhow::Result<()> {
-        let resp = self.request("tools/list", json!({})).await?;
         let mut tools = Vec::new();
-        if let Some(arr) = resp["tools"].as_array() {
-            for t in arr {
-                tools.push(McpToolInfo {
-                    name: t["name"].as_str().unwrap_or_default().to_string(),
-                    description: t["description"].as_str().unwrap_or_default().to_string(),
-                    input_schema: t["inputSchema"].clone(),
-                });
+        let mut cursor: Option<String> = None;
+        // tools/list is paginated; follow nextCursor until it stops.
+        loop {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let resp = self.request("tools/list", params).await?;
+            if let Some(arr) = resp["tools"].as_array() {
+                for t in arr {
+                    tools.push(McpToolInfo {
+                        name: t["name"].as_str().unwrap_or_default().to_string(),
+                        description: t["description"].as_str().unwrap_or_default().to_string(),
+                        input_schema: t["inputSchema"].clone(),
+                    });
+                }
+            }
+            match resp["nextCursor"].as_str() {
+                Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+                _ => break,
             }
         }
         self.tools = tools;
@@ -144,14 +182,20 @@ impl McpClient {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         match &mut self.transport {
             Transport::Stdio { stdin, .. } => {
+                let stdin = stdin
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("MCP server '{}' is shutting down", self.name))?;
                 let mut line = serde_json::to_string(&msg)?;
                 line.push('\n');
                 stdin.write_all(line.as_bytes()).await?;
                 stdin.flush().await?;
                 Ok(())
             }
-            Transport::Http { http, url, headers, session } => {
-                let mut rb = http.post(url.as_str()).json(&msg);
+            Transport::Http { http, url, headers, session, protocol } => {
+                let mut rb = http
+                    .post(url.as_str())
+                    .header("MCP-Protocol-Version", protocol.as_str())
+                    .json(&msg);
                 for (k, v) in headers.iter() {
                     rb = rb.header(k.as_str(), v.as_str());
                 }
@@ -170,6 +214,9 @@ impl McpClient {
 
         match &mut self.transport {
             Transport::Stdio { stdin, stdout, .. } => {
+                let stdin = stdin
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("MCP server '{}' is shutting down", self.name))?;
                 let mut line = serde_json::to_string(&msg)?;
                 line.push('\n');
                 stdin.write_all(line.as_bytes()).await?;
@@ -196,11 +243,12 @@ impl McpClient {
                     }
                 }
             }
-            Transport::Http { http, url, headers, session } => {
+            Transport::Http { http, url, headers, session, protocol } => {
                 let mut rb = http
                     .post(url.as_str())
                     .json(&msg)
-                    .header("Accept", "application/json, text/event-stream");
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", protocol.as_str());
                 for (k, v) in headers.iter() {
                     rb = rb.header(k.as_str(), v.as_str());
                 }
@@ -229,8 +277,11 @@ impl McpClient {
         }
     }
 
+    /// Close stdin, give the server a moment to exit, then kill it.
     pub async fn shutdown(mut self) {
-        if let Transport::Stdio { child, .. } = &mut self.transport {
+        if let Transport::Stdio { child, stdin, .. } = &mut self.transport {
+            *stdin = None;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
             let _ = child.kill().await;
         }
     }
@@ -252,12 +303,17 @@ fn extract_sse_json(body: &str) -> Option<&str> {
 
 /// Find an executable on PATH, honoring PATHEXT (so `npx` resolves to npx.cmd).
 pub fn which(command: &str) -> Option<std::path::PathBuf> {
+    // Explicit paths win as-is.
+    let direct = std::path::Path::new(command);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
     let path = std::env::var_os("PATH")?;
     let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
     for dir in std::env::split_paths(&path) {
-        let direct = dir.join(command);
-        if direct.is_file() {
-            return Some(direct);
+        let candidate = dir.join(command);
+        if candidate.is_file() {
+            return Some(candidate);
         }
         for ext in exts.split(';') {
             let ext = ext.trim();
@@ -307,10 +363,6 @@ mod tests {
         let v: Value = serde_json::from_str(json).unwrap();
         assert_eq!(v["result"]["ok"], true);
     }
-}
-#[cfg(test)]
-mod command_tests {
-    use super::*;
 
     #[test]
     fn resolves_real_executables() {

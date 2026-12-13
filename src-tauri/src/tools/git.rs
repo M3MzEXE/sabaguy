@@ -12,6 +12,18 @@ pub struct GitOutput {
     pub stderr: String,
 }
 
+/// Keep tool output inside a sane context budget.
+fn cap(s: String) -> String {
+    const MAX: usize = 20_000;
+    if s.chars().count() <= MAX {
+        s
+    } else {
+        let mut out: String = s.chars().take(MAX).collect();
+        out.push_str("\\n…(truncated)");
+        out
+    }
+}
+
 pub async fn run_git(repo: &str, args: &[&str]) -> GitOutput {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C").arg(repo).args(args);
@@ -22,8 +34,8 @@ pub async fn run_git(repo: &str, args: &[&str]) -> GitOutput {
             ok: output.status.success(),
             code: output.status.code(),
             command: format!("git -C {repo} {}", args.join(" ")),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            stdout: cap(String::from_utf8_lossy(&output.stdout).to_string()),
+            stderr: cap(String::from_utf8_lossy(&output.stderr).to_string()),
         },
         Err(e) => GitOutput {
             ok: false,

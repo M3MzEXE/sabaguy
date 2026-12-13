@@ -59,6 +59,8 @@ pub struct SkillSummary {
     pub category: String,
     pub params: Vec<SkillParam>,
     pub calls: Vec<String>,
+    /// The command a script skill would run, shown before execution.
+    pub command: String,
 }
 
 impl From<&Skill> for SkillSummary {
@@ -70,6 +72,11 @@ impl From<&Skill> for SkillSummary {
             category: s.category.clone(),
             params: s.params.clone(),
             calls: s.calls.clone(),
+            command: if s.command.is_empty() {
+                String::new()
+            } else {
+                format!("{} {}", s.command, s.args.join(" "))
+            },
         }
     }
 }

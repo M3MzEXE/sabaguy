@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { api } from "../api";
 import { Markdown } from "./Markdown";
 
 export type Block =
@@ -69,6 +70,8 @@ function UiBlock({
       return <ChartBlock data={d} />;
     case "graphic":
       return <GraphicBlock data={d} />;
+    case "media":
+      return <MediaBlock data={d} />;
     default:
       return (
         <div className="ui-block">
@@ -464,4 +467,39 @@ export function sanitizeSvg(svg: string): string {
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*')/gi, "")
     .replace(/javascript:/gi, "");
+}
+
+/// Show a local image, video or audio file from the user's computer.
+function MediaBlock({ data }: { data: Record<string, unknown> }) {
+  const path = str(data.path);
+  const [src, setSrc] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!path) return;
+    let cancelled = false;
+    api
+      .filesMedia(path)
+      .then((url) => {
+        if (!cancelled) setSrc(url);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+  const isVideo = src?.startsWith("data:video");
+  const isAudio = src?.startsWith("data:audio");
+  return (
+    <div className="ui-block">
+      <div className="ui-label">media · {path}</div>
+      {error && <div className="notice error">{error}</div>}
+      {src && isVideo && <video src={src} controls style={{ maxWidth: "100%" }} />}
+      {src && isAudio && <audio src={src} controls style={{ width: "100%" }} />}
+      {src && !isVideo && !isAudio && (
+        <img src={src} alt={path} style={{ maxWidth: "100%" }} />
+      )}
+    </div>
+  );
 }

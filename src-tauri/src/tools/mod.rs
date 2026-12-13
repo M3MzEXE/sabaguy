@@ -21,6 +21,7 @@ pub fn register_all(registry: &ToolRegistry, state: Arc<crate::AppState>) {
     register_profile_tools(registry, state.clone());
     register_task_tools(registry, state.clone());
     register_plan_tool(registry);
+    register_canvas_tools(registry, state.clone());
     register_browser_tools(registry, state.clone());
     register_subagent_tool(registry);
     register_terminal_tool(registry, state.clone());
@@ -336,6 +337,7 @@ fn register_computer_tools(registry: &ToolRegistry, state: Arc<crate::AppState>)
                         &preview,
                         cfg.computer.permission,
                         &cfg.computer.allowlist,
+                        cfg.computer.confirm_timeout_secs,
                     )
                     .await;
                 if !approved {
@@ -874,6 +876,7 @@ fn register_terminal_tool(registry: &ToolRegistry, state: Arc<crate::AppState>) 
                         &preview,
                         cfg.computer.permission,
                         &cfg.computer.allowlist,
+                        cfg.computer.confirm_timeout_secs,
                     )
                     .await;
                 if !approved {
@@ -896,4 +899,88 @@ fn register_terminal_tool(registry: &ToolRegistry, state: Arc<crate::AppState>) 
             })
         },
     }));
+}
+/// Overlay and canvas authoring. These tools are always registered so the
+/// model can always reach them during a call or a normal chat.
+fn register_canvas_tools(registry: &ToolRegistry, state: Arc<crate::AppState>) {
+    let overlay_doc = "Write a reactive camera overlay (a complete HTML document). Its script receives tracked landmark frames from the call UI via: \
+addEventListener(\"message\", e => { const f = e.data; /* f.face (478 pts), f.hands (21 pts each), f.pose (33 pts), f.faceBlendshapes */ }). \
+Coordinates are normalized 0..1 of the mirrored camera view, so multiply by canvas width/height. \
+Draw props, masks, labels or effects anchored to landmarks: palm = average of hand points 0, 5, 17; rotate toward point 9. \
+The overlay runs in a sandboxed iframe (allow-scripts). Example: to put a bottle in the hand, draw a bottle at the palm rotated by atan2(middle - wrist).";
+
+    let s = state.clone();
+    registry.register(Arc::new(AsyncTool {
+        name: "write_overlay".to_string(),
+        description: overlay_doc.to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "File name without extension, e.g. bottle-in-hand" },
+                "code": { "type": "string", "description": "The complete HTML document" }
+            },
+            "required": ["name", "code"]
+        }),
+        func: move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
+            let s = s.clone();
+            let conversation = ctx.conversation.clone();
+            Box::pin(async move {
+                let name = sanitize_asset_name(args["name"].as_str().unwrap_or("overlay"));
+                let code = args["code"].as_str().unwrap_or("");
+                if code.trim().is_empty() {
+                    return Err(ToolError::new("code is required"));
+                }
+                let root = crate::tools::files::workspace_root(&s.data_dir, &conversation);
+                let path = root.join("overlays").join(format!("{name}.html"));
+                let cfg = s.config.read().files.clone();
+                crate::tools::files::write_file(&cfg, &path.display().to_string(), code)
+                    .map_err(|e| ToolError::new(e.to_string()))?;
+                Ok(json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "hint": "Open Call -> overlay -> pick it from the list."
+                }))
+            })
+        },
+    }));
+
+    let s = state.clone();
+    registry.register(Arc::new(AsyncTool {
+        name: "write_canvas".to_string(),
+        description: "Write an interactive canvas program (complete HTML document with JS) shown full-screen on the call canvas: games, visualizations, animations, tools. It runs in a sandboxed iframe and can be interacted with. Saved to canvas/<name>.html in the thread workspace.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "html": { "type": "string", "description": "The complete HTML document" }
+            },
+            "required": ["name", "html"]
+        }),
+        func: move |args: Value, ctx: &ToolContext| -> ToolFuture<'static> {
+            let s = s.clone();
+            let conversation = ctx.conversation.clone();
+            Box::pin(async move {
+                let name = sanitize_asset_name(args["name"].as_str().unwrap_or("canvas"));
+                let html = args["html"].as_str().unwrap_or("");
+                if html.trim().is_empty() {
+                    return Err(ToolError::new("html is required"));
+                }
+                let root = crate::tools::files::workspace_root(&s.data_dir, &conversation);
+                let path = root.join("canvas").join(format!("{name}.html"));
+                let cfg = s.config.read().files.clone();
+                crate::tools::files::write_file(&cfg, &path.display().to_string(), html)
+                    .map_err(|e| ToolError::new(e.to_string()))?;
+                Ok(json!({ "ok": true, "path": path.display().to_string() }))
+            })
+        },
+    }));
+}
+
+fn sanitize_asset_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches('-').to_string();
+    if cleaned.is_empty() { "asset".to_string() } else { cleaned }
 }

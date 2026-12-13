@@ -32,6 +32,10 @@ pub struct TurnRequest {
     /// Thinking level: off / default / low / medium / max.
     #[serde(default)]
     pub thinking: Option<String>,
+    /// True when the turn comes from the live call UI: the model should know it
+    /// is on a call and that images are camera frames.
+    #[serde(default)]
+    pub call: bool,
     /// Force a planning pass for this turn (`/plan`).
     #[serde(default)]
     pub force_plan: bool,
@@ -67,9 +71,17 @@ impl Orchestrator {
         let run_id = uuid::Uuid::new_v4().to_string();
         let cancelled = Arc::new(AtomicBool::new(false));
         let conversation = req.conversation.clone();
-        self.runs
-            .lock()
-            .insert(conversation.clone(), cancelled.clone());
+        {
+            let mut runs = self.runs.lock();
+            if runs.contains_key(&conversation) {
+                drop(runs);
+                state
+                    .bus
+                    .error(&conversation, "A turn is already running in this conversation.");
+                return Err("a turn is already running in this conversation".into());
+            }
+            runs.insert(conversation.clone(), cancelled.clone());
+        }
         state.computer.clear_abort();
         let result = self.run_inner(state, req, run_id, cancelled).await;
         self.runs.lock().remove(&conversation);
@@ -98,7 +110,20 @@ impl Orchestrator {
                 .delete_messages_after(&conversation, last_user.id)
                 .map_err(|e| e.to_string())?;
             req.text = last_user.content;
+            // Re-use the attachments of the message being regenerated.
             req.images.clear();
+            req.audio.clear();
+            if let Some(list) = last_user.attachments.as_ref().and_then(|a| a.as_array()) {
+                for item in list {
+                    if let Some(s) = item.as_str() {
+                        if s.starts_with("data:image") {
+                            req.images.push(s.to_string());
+                        } else if s.starts_with("data:audio") {
+                            req.audio.push(s.to_string());
+                        }
+                    }
+                }
+            }
         }
 
         if req.text.trim().is_empty() && req.images.is_empty() {
@@ -159,19 +184,25 @@ impl Orchestrator {
                 .map_err(|e| e.to_string())?;
         }
 
-        let mut messages: Vec<Value> = Vec::new();
+        // Some chat templates (LM Studio Jinja) only allow a system message as
+        // the very first message, so everything leading is merged into one.
+        let mut system_parts: Vec<String> = Vec::new();
         if let Some((summary, upto_id)) = compact_history(&state, &cfg, &conversation).await {
-            messages.push(json!({
-                "role": "system",
-                "content": format!(
-                    "Summary of earlier conversation (messages up to #{upto_id}):\n{summary}"
-                ),
-            }));
+            system_parts.push(format!(
+                "Summary of earlier conversation (messages up to #{upto_id}):\n{summary}"
+            ));
         }
-        messages.push(json!({
+        if req.call {
+            system_parts.push(
+                "You are on a live voice/video call with the user. Images attached to their messages are frames from their camera and audio is their speech. Keep replies short and natural to speak aloud, and never say you cannot see images when a frame is attached."
+                    .to_string(),
+            );
+        }
+        system_parts.push(self.system_prompt(&state, &cfg, &conversation, &req.text, &plan));
+        let mut messages: Vec<Value> = vec![json!({
             "role": "system",
-            "content": self.system_prompt(&state, &cfg, &conversation, &req.text, &plan),
-        }));
+            "content": system_parts.join("\n\n"),
+        })];
         let history = state
             .store
             .load_messages(&conversation)
@@ -181,7 +212,35 @@ impl Orchestrator {
             .iter()
             .filter(|m| m.id > summary_upto)
             .collect();
-        let start = relevant.len().saturating_sub(cfg.agent.history_limit.max(2));
+        let start0 = relevant.len().saturating_sub(cfg.agent.history_limit.max(2));
+        let mut start = start0;
+        // Never start the window inside a tool sequence.
+        while start < relevant.len() && relevant[start].role == "tool" {
+            start += 1;
+        }
+        // Token budget: drop the oldest messages until the window fits the model.
+        let model_key = req
+            .model
+            .clone()
+            .or_else(|| cfg.routing.chain(category).first().cloned())
+            .unwrap_or_default();
+        let window = cfg
+            .routing
+            .context_window_for(&model_key)
+            .unwrap_or(cfg.agent.context_window_default);
+        let budget = window.saturating_sub(cfg.agent.compaction_reserve).max(2000);
+        let mut tokens: usize = relevant[start..]
+            .iter()
+            .map(|m| estimate_tokens(&m.content))
+            .sum();
+        while start < relevant.len().saturating_sub(1) && tokens > budget {
+            tokens = tokens.saturating_sub(estimate_tokens(&relevant[start].content));
+            start += 1;
+            while start < relevant.len() && relevant[start].role == "tool" {
+                tokens = tokens.saturating_sub(estimate_tokens(&relevant[start].content));
+                start += 1;
+            }
+        }
         let last_id = history.last().map(|h| h.id).unwrap_or(0);
         for m in &relevant[start..] {
             if m.role == "user" && m.id == last_id && m.content == req.text {
@@ -190,14 +249,20 @@ impl Orchestrator {
                 messages.push(to_openai_message(m));
             }
         }
+        // Repair dangling tool sequences left behind by cancelled turns.
+        let mut messages = sanitize_messages(messages);
 
         let max_steps = cfg.agent.max_steps.max(1);
         let mut step_cursor = 0usize;
-        let reasoning = req
-            .thinking
-            .as_deref()
-            .and_then(crate::llm::reasoning_param);
+        // Calls force reasoning off (zero budget) so voice turns stay fast.
+        let reasoning = if req.call {
+            Some(json!({ "enabled": false }))
+        } else {
+            req.thinking.as_deref().and_then(crate::llm::reasoning_param)
+        };
         let mut edited = false;
+        let mut edited_ever = false;
+        let mut reviewed = false;
 
         for _step in 0..max_steps {
             if cancelled.load(Ordering::SeqCst) {
@@ -218,9 +283,11 @@ impl Orchestrator {
             }
 
             let started = std::time::Instant::now();
+            let mut partial = String::new();
             let completion = {
                 let mut on_token = |delta: &str| {
                     if !cancelled.load(Ordering::SeqCst) {
+                        partial.push_str(delta);
                         bus.token(&conversation, &run_id, delta);
                     }
                 };
@@ -230,22 +297,59 @@ impl Orchestrator {
                     .map(str::trim)
                     .filter(|m| !m.is_empty() && *m != "auto")
                     .map(crate::llm::parse_model_ref);
-                state
+                let fut = state
                     .router
-                    .complete(&cfg, category, preferred, &messages, &tools, reasoning.clone(), &mut on_token)
-                    .await
+                    .complete(&cfg, category, preferred, &messages, &tools, reasoning.clone(), &mut on_token);
+                // Cancelling must actually stop the request, not just mute it.
+                tokio::select! {
+                    res = fut => res,
+                    _ = wait_until_cancelled(cancelled.clone()) => {
+                        bus.run_state(&conversation, &run_id, "cancelled", json!({}));
+                        return Ok(());
+                    }
+                }
             };
 
             let (completion, model_ref) = match completion {
                 Ok(pair) => pair,
                 Err(err) => {
+                    if !partial.is_empty() {
+                        let _ = state.store.append_message(
+                            &conversation,
+                            "assistant",
+                            &format!("{partial}\n\n(interrupted: {})", err.message),
+                            None,
+                            None,
+                        );
+                    }
                     bus.error(&conversation, &err.message);
                     bus.run_state(&conversation, &run_id, "error", json!({ "message": err.message }));
                     return Err(err.message);
                 }
             };
 
+            if completion.finish_reason.as_deref() == Some("length") {
+                messages.push(json!({
+                    "role": "user",
+                    "content": "[harness note] The previous response hit the max_tokens limit and may be truncated. Continue in smaller pieces if needed."
+                }));
+            }
+
             if completion.tool_calls.is_empty() {
+                // One cheap self-review after code changes before answering.
+                if !reviewed && edited_ever && !cfg.agent.verify_command.trim().is_empty() {
+                    reviewed = true;
+                    if let Some(note) = self_review(&state, &cfg, &workspace).await {
+                        bus.tool(&conversation, "self_review", "done", json!({ "result": truncate(&note, 600) }));
+                        messages.push(json!({
+                            "role": "user",
+                            "content": format!(
+                                "[harness note] A self-review of your changes flagged issues. Fix them if they are real, then answer:\n{note}"
+                            ),
+                        }));
+                        continue;
+                    }
+                }
                 let text = completion.text.trim_end().to_string();
                 state
                     .store
@@ -255,12 +359,18 @@ impl Orchestrator {
                     bus.step(&conversation, plan_step.index, &plan_step.title, "done");
                 }
                 let elapsed = started.elapsed().as_secs_f64();
-                let tokens = estimate_tokens(&text);
+                let tokens = completion
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u["completion_tokens"].as_u64())
+                    .map(|t| t as usize)
+                    .unwrap_or_else(|| estimate_tokens(&text));
                 let tokens_per_sec = if elapsed > 0.0 {
                     (tokens as f64 / elapsed * 10.0).round() / 10.0
                 } else {
                     0.0
                 };
+                spawn_after_turn(&state, &cfg, &conversation);
                 bus.run_state(
                     &conversation,
                     &run_id,
@@ -268,9 +378,11 @@ impl Orchestrator {
                     json!({
                         "model": model_ref.model,
                         "provider": model_ref.provider.label(),
+                        "modelLabel": format!("{} · {}", model_ref.model, model_ref.provider.label()),
                         "tokensPerSec": tokens_per_sec,
                         "tokens": tokens,
-                        "elapsedMs": (elapsed * 1000.0).round() as u64
+                        "elapsedMs": (elapsed * 1000.0).round() as u64,
+                        "usage": completion.usage
                     }),
                 );
                 return Ok(());
@@ -322,7 +434,40 @@ impl Orchestrator {
                     return Ok(());
                 }
                 bus.tool(&conversation, &tc.name, "start", json!({ "arguments": tc.arguments }));
-                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let args: Value = match serde_json::from_str(&tc.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let content = json!({
+                            "ok": false,
+                            "error": format!(
+                                "tool arguments were not valid JSON ({e}). Retry with valid JSON and smaller arguments."
+                            )
+                        })
+                        .to_string();
+                        bus.tool(
+                            &conversation,
+                            &tc.name,
+                            "error",
+                            json!({ "result": truncate(&content, 500) }),
+                        );
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": content,
+                        }));
+                        state
+                            .store
+                            .append_message(
+                                &conversation,
+                                "tool",
+                                &content,
+                                Some(&json!({ "name": tc.name, "arguments": tc.arguments })),
+                                Some(&tc.id),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                };
 
                 // Planning is the model's call: it asks for a plan when it wants one.
                 if tc.name == "make_plan" {
@@ -348,6 +493,7 @@ impl Orchestrator {
                 };
                 if ok && (tc.name == "fs_write" || tc.name == "fs_edit" || tc.name == "git_commit") {
                     edited = true;
+                    edited_ever = true;
                 }
                 bus.tool(
                     &conversation,
@@ -387,9 +533,9 @@ impl Orchestrator {
                 let output = run_verify(&cfg.agent.verify_command, &root).await;
                 bus.tool(&conversation, "verify", "done", json!({ "result": truncate(&output, 1200) }));
                 messages.push(json!({
-                    "role": "system",
+                    "role": "user",
                     "content": format!(
-                        "Verify command `{}` output (fix failures before answering):\n{}",
+                        "[harness note] Verify command `{}` output (fix failures before answering):\n{}",
                         cfg.agent.verify_command,
                         truncate(&output, 4000)
                     ),
@@ -400,9 +546,9 @@ impl Orchestrator {
             // steps cannot drag the thread back to an abandoned objective.
             if plan.steps.len() > 1 {
                 messages.push(json!({
-                    "role": "system",
+                    "role": "user",
                     "content": format!(
-                        "Step {}/{} done. Current goal: {}. Use the tool results above; do not revisit completed steps.",
+                        "[harness note] Step {}/{} done. Current goal: {}. Use the tool results above; do not revisit completed steps.",
                         step_cursor.min(plan.steps.len()),
                         plan.steps.len(),
                         plan.goal
@@ -622,6 +768,62 @@ pub fn estimate_tokens(text: &str) -> usize {
     (text.chars().count() / 4).max(1)
 }
 
+/// Sleep until the cancel flag is set (polled so we never miss it).
+async fn wait_until_cancelled(flag: Arc<AtomicBool>) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
+/// Drop or repair tool messages that do not pair with an assistant tool_calls
+/// message. Cancelled turns can leave such sequences in the stored history,
+/// and providers reject the whole request when they see them.
+pub fn sanitize_messages(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        if m["role"] == "tool" {
+            // Orphan tool result: skip.
+            i += 1;
+            continue;
+        }
+        if m["role"] == "assistant" && m["tool_calls"].is_array() {
+            let ids: Vec<String> = m["tool_calls"]
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|c| c["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut j = i + 1;
+            let mut found: Vec<String> = Vec::new();
+            while j < messages.len() && messages[j]["role"] == "tool" {
+                if let Some(id) = messages[j]["tool_call_id"].as_str() {
+                    found.push(id.to_string());
+                }
+                j += 1;
+            }
+            let complete = !ids.is_empty() && ids.iter().all(|id| found.iter().any(|f| f == id));
+            if complete {
+                out.extend(messages[i..j].iter().cloned());
+            } else {
+                let text = m["content"].as_str().unwrap_or("");
+                if !text.trim().is_empty() {
+                    out.push(json!({ "role": "assistant", "content": text }));
+                }
+            }
+            i = j;
+            continue;
+        }
+        out.push(m.clone());
+        i += 1;
+    }
+    out
+}
+
 fn recent_history_lines(state: &AppState, conversation: &str, n: usize) -> String {
     match state.store.load_messages(conversation) {
         Ok(msgs) => msgs
@@ -712,9 +914,15 @@ async fn compact_history(
         return None;
     }
 
-    let cut = msgs.len() / 2;
-    let upto_id = msgs.get(cut.saturating_sub(1)).map(|m| m.id)?;
-    let transcript = msgs[..cut]
+    // Only cut at a user-message boundary: an assistant tool_calls message
+    // must never be summarized away while its tool results stay behind.
+    let half = msgs.len() / 2;
+    let end = msgs[..half].iter().rposition(|m| m.role == "user")?;
+    if end < 2 {
+        return None;
+    }
+    let upto_id = msgs[end - 1].id;
+    let transcript = msgs[..end]
         .iter()
         .map(|m| format!("{}: {}", m.role, truncate(&m.content, 600)))
         .collect::<Vec<_>>()
@@ -787,7 +995,7 @@ You are the user's daily-life assistant: research, files, git, reminders, drafts
 - Be direct and concise. Lead with the answer, then details if they matter.
 - Use tools whenever they help: web_search, web_fetch, fs_list, fs_read, fs_write, fs_edit, \
 git_status, git_diff, git_log, git_commit, remember, recall, pin_memory, run_skill, schedule_task, \
-make_plan, computer_screenshot, computer_input.
+make_plan, write_overlay, write_canvas, computer_screenshot, computer_input.
 - Never invent tool output. If a tool fails, say what failed and try a reasonable alternative.
 - The current date, time and timezone are appended to every user message as a [Context: ...] line. \
 Use it for anything time-related; never guess the date.
@@ -817,11 +1025,18 @@ Emit at most two blocks per answer, each on its own lines. Never wrap them in an
 ## Planning and skills
 - Plan only when the task is genuinely multi-step: call make_plan with 2-5 concrete steps. \
 Simple questions, single lookups and single commands never need a plan.
+- write_overlay and write_canvas are always available: use them for reactive camera overlays and interactive canvases (games, visualizations).
 - Skills are optional shortcuts. Only invoke one when the user names it, uses /skill, or the \
 request exactly matches its description. Never load a skill just because it exists.
 
 ## Images
 - When the user's message contains images you can see them. Never claim you cannot.
+
+## Camera and calls
+- During a call the user may send camera frames (images) and voice notes (audio). Treat a frame as the current scene and answer about what is visible.
+- You CAN build overlays: write one self-contained HTML document whose script receives tracked landmarks and draws on a canvas. The user pastes it into Call -> Overlay -> edit. Hands have 21 landmarks (wrist 0, thumb 1-4, index 5-8, middle 9-12, ring 13-16, pinky 17-20), the face 478, the pose 33.
+- Draw props, masks, labels or effects anchored to those points. For a request like adding a bottle to the hand: place it at the palm (average of landmarks 0, 5 and 17) rotated toward the wrist->middle finger (9) direction and it will follow the hand.
+- Frames arrive via addEventListener(\"message\", e => { e.data has face, hands, pose, faceBlendshapes }); coordinates are normalized 0..1 of the mirrored view. Keep overlays dependency-free.
 
 ## Coding
 - Work inside the thread's project folder. Read before you edit; prefer fs_edit for surgical changes.
@@ -858,6 +1073,199 @@ pub fn to_openai_message(m: &Message) -> Value {
         "system" => json!({ "role": "system", "content": m.content }),
         _ => json!({ "role": "user", "content": m.content }),
     }
+}
+
+/// One cheap review of the uncommitted workspace diff after code changes.
+async fn self_review(
+    state: &AppState,
+    cfg: &AppConfig,
+    workspace: &std::path::Path,
+) -> Option<String> {
+    let repo = workspace.display().to_string();
+    let diff = crate::tools::git::diff(&repo, None, false).await;
+    if !diff.ok || diff.stdout.trim().is_empty() {
+        return None;
+    }
+    let prompt = format!(
+        "Review this uncommitted diff for obvious bugs, mistakes or unfinished edits. \
+         Reply with a first line starting PASS or FIX, then at most 3 short bullets.\n\n{}",
+        truncate(&diff.stdout, 8000)
+    );
+    let review = state
+        .router
+        .complete_simple(
+            cfg,
+            ModelCategory::Fast,
+            "You review code diffs critically but briefly.",
+            &prompt,
+        )
+        .await
+        .ok()?;
+    if review.trim().to_uppercase().starts_with("FIX") {
+        Some(review)
+    } else {
+        None
+    }
+}
+
+/// Post-turn bookkeeping that must not delay the answer.
+fn spawn_after_turn(state: &Arc<AppState>, cfg: &AppConfig, conversation: &str) {
+    let state = state.clone();
+    let cfg = cfg.clone();
+    let conversation = conversation.to_string();
+    tauri::async_runtime::spawn(async move {
+        // Both are extra model calls; off by default so local inference is not
+        // slowed by background work.
+        if cfg.agent.auto_title {
+            auto_title(&state, &cfg, &conversation).await;
+        }
+        if cfg.agent.auto_memory {
+            auto_memory(&state, &cfg, &conversation).await;
+        }
+    });
+}
+
+/// Give the thread a real title after its first exchange, unless the user
+/// already renamed it.
+async fn auto_title(state: &AppState, cfg: &AppConfig, conversation: &str) {
+    let key = format!("titled:{conversation}");
+    if state.store.kv_get(&key).ok().flatten().is_some() {
+        return;
+    }
+    let history = state.store.load_messages(conversation).unwrap_or_default();
+    let user = history
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    let assistant = history
+        .iter()
+        .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    if user.is_empty() || assistant.is_empty() {
+        return;
+    }
+    let current = state
+        .store
+        .list_conversations()
+        .ok()
+        .and_then(|list| list.into_iter().find(|c| c.id == conversation))
+        .map(|c| c.title)
+        .unwrap_or_default();
+    if current != first_line_title(&user) && current != "New conversation" {
+        let _ = state.store.kv_set(&key, "1");
+        return;
+    }
+    let prompt = format!(
+        "User: {}\nAssistant: {}\n\nGive a 2-5 word title for this conversation. \
+         Reply with the title only, no quotes.",
+        truncate(&user, 500),
+        truncate(&assistant, 800)
+    );
+    if let Ok(title) = state
+        .router
+        .complete_simple(
+            cfg,
+            ModelCategory::Fast,
+            "You name conversations tersely.",
+            &prompt,
+        )
+        .await
+    {
+        let title = title.trim().trim_matches('"').lines().next().unwrap_or("").to_string();
+        if !title.is_empty() && title.chars().count() <= 60 {
+            let _ = state.store.rename_conversation(conversation, &title);
+        }
+    }
+    let _ = state.store.kv_set(&key, "1");
+}
+
+/// Fold durable facts from the last exchange into the profile and memory.
+async fn auto_memory(state: &AppState, cfg: &AppConfig, conversation: &str) {
+    if !cfg.agent.auto_memory {
+        return;
+    }
+    let history = state.store.load_messages(conversation).unwrap_or_default();
+    let user = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    let assistant = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    if user.is_empty() || assistant.is_empty() {
+        return;
+    }
+    let prompt = format!(
+        "Conversation excerpt:\nUser: {}\nAssistant: {}\n\n\
+         Extract only durable personal facts worth remembering across sessions (name, birthday, \
+         preferences, people, ongoing projects, reminders). Reply with JSON: \
+         {{\"profile\": {{\"key\": \"value\"}}, \"memories\": [\"short fact\"]}}. \
+         Use {{}} when nothing is durable.",
+        truncate(&user, 800),
+        truncate(&assistant, 1200)
+    );
+    let Ok(raw) = state
+        .router
+        .complete_simple(
+            cfg,
+            ModelCategory::Fast,
+            "You extract durable user facts. Reply with JSON only.",
+            &prompt,
+        )
+        .await
+    else {
+        return;
+    };
+    let slice = json_slice(&raw);
+    let Ok(value) = serde_json::from_str::<Value>(&slice) else {
+        return;
+    };
+    let profile_patch = &value["profile"];
+    if profile_patch
+        .as_object()
+        .map(|o| !o.is_empty())
+        .unwrap_or(false)
+    {
+        let _ = crate::profile::merge(&state.store, profile_patch);
+    }
+    let mut saved: Vec<String> = Vec::new();
+    if let Some(list) = value["memories"].as_array() {
+        for item in list.iter().take(3) {
+            let Some(text) = item.as_str().map(str::trim) else { continue };
+            if text.chars().count() < 6 {
+                continue;
+            }
+            let known = state
+                .store
+                .recall(text, 3)
+                .map(|hits| hits.iter().any(|m| m.text.eq_ignore_ascii_case(text)))
+                .unwrap_or(false);
+            if !known && state.store.add_memory(text, "auto").is_ok() {
+                saved.push(text.to_string());
+            }
+        }
+    }
+    if !saved.is_empty() {
+        state.bus.emit(crate::events::HarnessEvent::new(
+            "memory",
+            json!({ "saved": saved }),
+        ));
+    }
+}
+
+/// Pull the first JSON object out of a model reply.
+fn json_slice(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let start = trimmed.find('{').unwrap_or(0);
+    let end = trimmed.rfind('}').map(|i| i + 1).unwrap_or(trimmed.len());
+    trimmed[start..end].to_string()
 }
 
 #[cfg(test)]
@@ -916,5 +1324,26 @@ mod tests {
         assert!(summary.contains("birthdate: 1815-12-10"));
         assert!(summary.contains("call mom"));
         assert!(!summary.contains("empty"));
+    }
+    #[test]
+    fn sanitizes_dangling_tool_sequences() {
+        let msgs = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [
+                { "id": "a", "type": "function", "function": { "name": "x", "arguments": "{}" } }
+            ]}),
+            json!({ "role": "tool", "tool_call_id": "b", "content": "orphan" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [
+                { "id": "c", "type": "function", "function": { "name": "y", "arguments": "{}" } }
+            ]}),
+            json!({ "role": "tool", "tool_call_id": "c", "content": "done" }),
+            json!({ "role": "assistant", "content": "final" }),
+        ];
+        let out = sanitize_messages(msgs);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["role"], "user");
+        assert_eq!(out[1]["tool_calls"][0]["id"], "c");
+        assert_eq!(out[2]["tool_call_id"], "c");
+        assert_eq!(out[3]["content"], "final");
     }
 }

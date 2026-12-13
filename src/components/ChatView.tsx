@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api, type Message } from "../api";
 import { ArtifactPanel, extractArtifacts } from "./Artifacts";
 import { MessageBody } from "./UiBlocks";
+import { startRecording, type Recorder } from "../audio";
+import { speakWithKokoro, stopKokoro } from "../speech";
 
 export type LiveItem =
   | { type: "text"; text: string }
@@ -13,6 +15,7 @@ export interface TurnStats {
 }
 
 interface Props {
+  conversationId: string;
   messages: Message[];
   live: LiveItem[];
   running: boolean;
@@ -28,6 +31,7 @@ interface Props {
     forcePlan: boolean
   ) => void;
   onCancel: () => void;
+  onCall?: () => void;
   onRegenerate: (model: string | null) => void;
   onEditMessage: (message: Message, text: string) => void;
   onReact: (message: Message, emoji: string) => void;
@@ -94,44 +98,6 @@ function extractVideoFrames(file: File): Promise<string[]> {
   });
 }
 
-/// Re-encode recorded audio as 16-bit WAV so audio models accept it.
-async function encodeWav(blob: Blob): Promise<string> {
-  const buf = await blob.arrayBuffer();
-  const ctx = new AudioContext();
-  const decoded = await ctx.decodeAudioData(buf);
-  const pcm = decoded.getChannelData(0);
-  const rate = decoded.sampleRate;
-  const view = new DataView(new ArrayBuffer(44 + pcm.length * 2));
-  const write = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  write(0, "RIFF");
-  view.setUint32(4, 36 + pcm.length * 2, true);
-  write(8, "WAVE");
-  write(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, rate, true);
-  view.setUint32(28, rate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  write(36, "data");
-  view.setUint32(40, pcm.length * 2, true);
-  let off = 44;
-  for (let i = 0; i < pcm.length; i++) {
-    const s = Math.max(-1, Math.min(1, pcm[i]));
-    view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    off += 2;
-  }
-  const bytes = new Uint8Array(view.buffer);
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 32768) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  }
-  return "data:audio/wav;base64," + btoa(bin);
-}
-
 function ToolCard({
   name,
   phase,
@@ -169,6 +135,7 @@ function ToolCard({
 }
 
 export function ChatView({
+  conversationId,
   messages,
   live,
   running,
@@ -177,6 +144,7 @@ export function ChatView({
   onDraftConsumed,
   onSend,
   onCancel,
+  onCall,
   onRegenerate,
   onEditMessage,
   onReact,
@@ -187,7 +155,6 @@ export function ChatView({
   const [audio, setAudio] = useState<string[]>([]);
   const [recording, setRecording] = useState(false);
   const [speak, setSpeak] = useState(false);
-  const recorderRef = useRef<MediaRecorder | null>(null);
   const spokenRef = useRef<number>(0);
   const [model, setModel] = useState<string>("");
   const [thinking, setThinking] = useState<string>("default");
@@ -197,6 +164,19 @@ export function ChatView({
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+
+  // Switching threads must not leave the edit box from another message open.
+  useEffect(() => {
+    setEditing(null);
+  }, [conversationId]);
+
+  // Follow streaming output unless the user scrolled up.
+  useEffect(() => {
+    const el = listRef.current;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages, live]);
 
   useEffect(() => {
     if (draft) {
@@ -240,7 +220,7 @@ export function ChatView({
         .replace(/```[\s\S]*?```/g, " code block ")
         .replace(/[#*`>_\[\]()]/g, " ")
         .slice(0, 600);
-      if (window.speechSynthesis) window.speechSynthesis.speak(new SpeechSynthesisUtterance(clean));
+      speakWithKokoro(clean);
     }
   }, [messages, speak]);
 
@@ -252,24 +232,19 @@ export function ChatView({
       ? COMMANDS.filter((c) => c.cmd.startsWith(text.toLowerCase()))
       : [];
 
+  const recorderRef = useRef<Recorder | null>(null);
+
   const toggleRecording = async () => {
     if (recording) {
-      recorderRef.current?.stop();
       setRecording(false);
+      const wav = await recorderRef.current?.stop();
+      recorderRef.current = null;
+      if (wav) setAudio((prev) => [...prev, wav]);
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      const chunks: Blob[] = [];
-      recorder.ondataavailable = (e) => chunks.push(e.data);
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const wav = await encodeWav(new Blob(chunks));
-        setAudio((prev) => [...prev, wav]);
-      };
-      recorder.start();
-      recorderRef.current = recorder;
+      stopKokoro(); // barge-in: talking stops the agent voice
+      recorderRef.current = await startRecording();
       setRecording(true);
     } catch (e) {
       console.error("microphone unavailable", e);
@@ -365,7 +340,15 @@ export function ChatView({
     <div className="chat">
       <div className="chat-body-row">
         <div className="chat-column">
-          <div className="messages">
+          <div
+        className="messages"
+        ref={listRef}
+        onScroll={() => {
+          const el = listRef.current;
+          if (!el) return;
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+        }}
+      >
             {!hasMessages && (
               <div className="empty">
                 <h1>Quiet tools, sharp work.</h1>
@@ -500,7 +483,14 @@ export function ChatView({
             )}
           </div>
 
-          <div className="composer">
+          <div
+        className="composer"
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          for (const file of Array.from(e.dataTransfer.files)) onFile(file);
+        }}
+      >
             <div className="composer-box">
               {(images.length > 0 || files.length > 0) && (
                 <div className="composer-attachments">
@@ -550,8 +540,18 @@ export function ChatView({
                   e.target.style.height = "auto";
                   e.target.style.height = Math.min(e.target.scrollHeight, 220) + "px";
                 }}
+                onPaste={(e) => {
+                  for (const item of Array.from(e.clipboardData.items)) {
+                    if (item.type.startsWith("image/")) {
+                      const file = item.getAsFile();
+                      if (file) onFile(file);
+                    }
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
+                    // Do not send while an IME is composing (CJK input).
+                    if ((e.nativeEvent as KeyboardEvent).isComposing) return;
                     e.preventDefault();
                     if (!running) submit();
                   }
@@ -635,16 +635,22 @@ export function ChatView({
                   <span className="kbd">enter</span> send · <span className="kbd">/</span> commands
                 </span>
                 {running ? (
-                  <button className="danger" onClick={onCancel}>
-                    Stop
+                  <button className="icon-button danger" onClick={onCancel} title="Stop">
+                    <StopIcon />
                   </button>
                 ) : (
                   <button
-                    className="primary"
+                    className="icon-button primary"
                     onClick={() => submit()}
                     disabled={!text.trim() && images.length === 0 && files.length === 0}
+                    title="Send"
                   >
-                    Send
+                    <SendIcon />
+                  </button>
+                )}
+                {onCall && (
+                  <button className="icon-button" onClick={onCall} title="Start a call with the agent">
+                    <CallIcon />
                   </button>
                 )}
               </div>
@@ -659,3 +665,31 @@ export function ChatView({
     </div>
   );
 }
+const SendIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+    <path
+      d="M8 13V3M3.5 7.5 8 3l4.5 4.5"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      fill="none"
+      strokeLinecap="square"
+    />
+  </svg>
+);
+
+const StopIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+    <rect x="3" y="3" width="10" height="10" fill="currentColor" />
+  </svg>
+);
+
+const CallIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+    <path
+      d="M3.2 2.2c.9 0 1.6.9 2 1.9.3.8-.2 1.4-.7 1.9 1 2 2.5 3.5 4.5 4.5.5-.5 1.1-1 1.9-.7 1 .4 1.9 1.1 1.9 2 0 1.1-1.1 2-2.4 2C6.1 13.8 2.2 9.9 2.2 5.6c0-1.3.9-2.4 2-2.4z"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      fill="none"
+    />
+  </svg>
+);

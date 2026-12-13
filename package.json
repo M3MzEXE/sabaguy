@@ -1,7 +1,7 @@
 {
   "name": "sabaguy",
   "private": true,
-  "version": "2.2.0",
+  "version": "2.5.0",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -14,11 +14,15 @@
     "@fontsource/ibm-plex-mono": "^5.0.13",
     "@fontsource/ibm-plex-serif": "^5.0.19",
     "@fontsource/space-grotesk": "^5.0.18",
+    "@mediapipe/tasks-vision": "^1.4.0",
     "@tauri-apps/api": "^2.0.0",
+    "kokoro-js": "^1.2.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",
-    "remark-gfm": "^4.0.0"
+    "remark-gfm": "^4.0.0",
+    "runntime": "^0.5.0",
+    "typegpu": "^0.12.12"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0",

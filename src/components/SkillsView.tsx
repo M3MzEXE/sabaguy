@@ -14,6 +14,7 @@ export function SkillsView({ onSendToChat }: Props) {
   const [output, setOutput] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmed, setConfirmed] = useState<string | null>(null);
 
   const run = (skill: SkillSummary) => {
     setRunning(skill);
@@ -27,8 +28,17 @@ export function SkillsView({ onSendToChat }: Props) {
     setBusy(true);
     setOutput(null);
     try {
-      if (running.kind === "script") {
-        const result = await api.runScriptSkill(running.name, params);
+        if (running.kind === "script") {
+          // Script skills execute real commands: require an explicit second press.
+          if (confirmed !== running.name) {
+            setConfirmed(running.name);
+            setOutput(
+              `This will run:\n  ${running.command || "(no command set)"}\n\nPress Run again to confirm.`
+            );
+            return;
+          }
+          setConfirmed(null);
+          const result = await api.runScriptSkill(running.name, params);
         setOutput(
           [result.stdout, result.stderr].filter(Boolean).join("\n") ||
             `(exit code ${result.code})`
