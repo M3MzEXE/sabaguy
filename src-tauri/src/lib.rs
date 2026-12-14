@@ -4,6 +4,7 @@ pub mod config;
 pub mod events;
 pub mod g2p;
 pub mod harness;
+pub mod link;
 pub mod llm;
 pub mod logs;
 pub mod mcp;
@@ -100,7 +101,16 @@ pub fn run() {
                 }
             }
 
-            scheduler::start(state);
+            scheduler::start(state.clone());
+            if state.config.read().link.enabled {
+                let link_state = state.clone();
+                let port = state.config.read().link.port;
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = link::serve(link_state, port).await {
+                        crate::logs::log(format!("link server error: {e}"));
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

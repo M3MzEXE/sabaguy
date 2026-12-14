@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Sabaguy · mobile</title>
+<style>
+:root{--paper:#fff;--dim:#f5f4f0;--ink:#1f1d1a;--soft:#4a4741;--faint:#8a857c;--line:#e4e1d9;--strong:#cfccc2;--clay:#a4583f;--sage:#6b7a5e;--mono:"IBM Plex Mono",monospace;--serif:"IBM Plex Serif",serif;--body:"Space Grotesk",sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--body);font-size:14px}
+.mono{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+button{font-family:var(--body);font-size:13px;color:var(--ink);background:var(--paper);border:1px solid var(--strong);border-radius:0;padding:8px 14px;cursor:pointer}
+button:hover{background:var(--dim)}button.primary{background:var(--ink);color:var(--paper);border-color:var(--ink)}button.primary:hover{background:var(--clay);border-color:var(--clay)}
+input,textarea,select{font-family:var(--body);font-size:14px;color:var(--ink);background:var(--paper);border:1px solid var(--strong);border-radius:0;padding:8px 10px;width:100%}
+input:focus,textarea:focus{outline:none;border-color:var(--ink)}
+.top{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--dim)}
+.top h1{font-family:var(--serif);font-size:19px;font-weight:600;margin:0}
+.tabs{display:flex;border-bottom:1px solid var(--line)}
+.tabs button{flex:1;border:none;background:transparent;padding:10px;font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);border-bottom:2px solid transparent}
+.tabs button.active{color:var(--ink);border-bottom-color:var(--clay)}
+.view{display:none;padding:16px;max-width:760px;margin:0 auto}.view.active{display:block}
+.msg{margin-bottom:14px;padding:10px 12px;border-left:2px solid var(--strong)}
+.msg.user{border-left-color:var(--clay);background:var(--dim)}
+.msg.assistant{border-left-color:var(--sage)}
+.msg .who{font-family:var(--mono);font-size:9px;text-transform:uppercase;color:var(--faint);margin-bottom:4px}
+.msg pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12px}
+.composer{display:flex;gap:6px;align-items:flex-end;position:sticky;bottom:0;background:var(--paper);padding:10px 0}
+.composer textarea{min-height:44px;max-height:160px;resize:vertical}
+.iconbtn{width:40px;height:40px;display:grid;place-items:center;flex:none;padding:0}
+.conv-item{padding:8px 10px;border:1px solid var(--line);margin-bottom:6px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}
+.conv-item.active{border-color:var(--ink)}
+.notice{border-left:2px solid var(--clay);background:var(--dim);padding:8px 12px;font-size:12.5px;margin-bottom:10px}
+.notice.error{border-left-color:#9b3b2e;color:#9b3b2e}
+.notice.ok{border-left-color:var(--sage)}
+video{width:100%;background:#000;display:block}
+.callstage{position:relative;background:var(--dim);border:1px solid var(--line)}
+.callcaption{position:absolute;left:10px;right:10px;bottom:10px;background:rgba(20,19,17,.75);color:#fff;font-size:13px;padding:6px 10px;text-align:center}
+.chip{display:inline-block;font-family:var(--mono);font-size:10px;padding:2px 7px;border:1px solid var(--strong);margin:2px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+.small{font-size:12px;color:var(--faint)}
+#log{font-family:var(--mono);font-size:11px;white-space:pre-wrap;max-height:200px;overflow-y:auto;border:1px solid var(--line);padding:8px}
+</style>
+</head>
+<body>
+<div class="top"><h1>sabaguy</h1><span class="mono" id="status">offline</span><span style="flex:1"></span><span class="mono" id="ver"></span></div>
+<div class="tabs">
+  <button data-tab="chat" class="active">Chat</button>
+  <button data-tab="call">Call</button>
+  <button data-tab="memory">Memory</button>
+  <button data-tab="settings">Link</button>
+</div>
+
+<div id="pair" class="view active">
+  <h2>Connect to your PC</h2>
+  <p class="small">Enter your PC's address and the link password you set on it. All models run on the PC.</p>
+  <div id="pairErr"></div>
+  <div class="row"><input id="host" placeholder="PC address, e.g. 192.168.1.20"></div>
+  <div class="row"><input id="port" placeholder="port (default 7357)" value="7357"></div>
+  <div class="row"><input id="password" type="password" placeholder="link password"></div>
+  <button class="primary" id="pairBtn">Connect</button>
+</div>
+
+<div id="chat" class="view">
+  <div class="row"><select id="convs"></select><button id="newConv">New</button></div>
+  <div class="row"><select id="model"></select><button id="attachBtn">Attach</button><input type="file" id="file" hidden></div>
+  <div id="thread"></div>
+  <div class="composer">
+    <textarea id="input" placeholder="Message your PC agent…"></textarea>
+    <button class="primary iconbtn" id="send" title="Send">&#9650;</button>
+  </div>
+  <div class="small" id="attachInfo"></div>
+</div>
+
+<div id="call" class="view">
+  <div class="callstage">
+    <video id="cam" autoplay muted playsinline></video>
+    <div class="callcaption" id="caption">Tap start to talk</div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button id="micBtn" class="primary">Start talking</button>
+    <button id="flipBtn">Flip camera</button>
+    <select id="ttsModel"></select>
+    <select id="lang"><option value="en">English</option><option value="pt">Português</option><option value="fr">Français</option><option value="es">Español</option></select>
+  </div>
+  <div class="small" id="callNote"></div>
+</div>
+
+<div id="memory" class="view">
+  <h2>Memory</h2>
+  <div id="memList"></div>
+  <div class="row"><input id="memText" placeholder="remember something…"><button id="memAdd">Add</button></div>
+</div>
+
+<div id="settings" class="view">
+  <h2>Link</h2>
+  <div class="small" id="connInfo"></div>
+  <button id="disconnect">Disconnect</button>
+  <h3 style="margin-top:18px">Log</h3>
+  <div id="log"></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let token=localStorage.getItem("sab.token")||"", host=localStorage.getItem("sab.host")||"", port=localStorage.getItem("sab.port")||"7357", conv=localStorage.getItem("sab.conv")||"", ws=null, stream="", streamingEl=null, callStream=null, micActive=false, facing="user", attachments=[];
+const base=()=>`http://${host}:${port}`;
+const wsbase=()=>`ws://${host}:${port}/ws?token=${token}`;
+function log(m){const l=$("log");l.textContent+=m+"\n";l.scrollTop=l.scrollHeight}
+function note(id,m,err){$(id).innerHTML=m?`<div class="notice ${err?"error":""}">${m}</div>`:""}
+function auth(){return {"Authorization":"Bearer "+token}}
+async function api(path,opt={}){const r=await fetch(base()+path,{...opt,headers:{...auth(),...(opt.headers||{})}});if(!r.ok)throw new Error(await r.text());return r.json()}
+function setTab(t){document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));$(t).classList.add("active");document.querySelectorAll(".tabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===t));localStorage.setItem("sab.tab",t)}
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{if(!token&&b.dataset.tab!=="settings"){setTab("pair");return}setTab(b.dataset.tab)});
+
+$("pairBtn").onclick=async()=>{
+  host=$("host").value.trim();port=$("port").value.trim()||"7357";const pw=$("password").value;
+  try{
+    const r=await fetch(base()+"/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:pw})});
+    if(!r.ok)throw new Error(await r.text());
+    const data=await r.json();token=data.token;
+    localStorage.setItem("sab.token",token);localStorage.setItem("sab.host",host);localStorage.setItem("sab.port",port);
+    await boot();
+  }catch(e){note("pairErr","Connection failed: "+e.message,true)}
+};
+
+async function boot(){
+  $("status").textContent="connected";
+  const h=await api("/api/health").catch(()=>null);if(h)$("ver").textContent="v"+h.version;
+  setTab("chat");await Promise.all([loadConvs(),loadModels(),loadMem(),loadTtsModels()]);openWs();
+}
+
+async function loadConvs(){
+  const list=await api("/api/conversations");const sel=$("convs");sel.innerHTML="";
+  list.forEach(c=>{const o=document.createElement("option");o.value=c.id;o.textContent=c.title;sel.appendChild(o)});
+  if(conv)sel.value=conv;else if(list.length)sel.value=list[0].id;
+  conv=sel.value;localStorage.setItem("sab.conv",conv);await loadThread();
+}
+$("convs").onchange=async()=>{conv=$("convs").value;localStorage.setItem("sab.conv",conv);await loadThread()};
+$("newConv").onclick=async()=>{const r=await api("/api/conversations",{method:"POST"});conv=r.id;await loadConvs();$("thread").innerHTML=""};
+
+async function loadThread(){
+  if(!conv)return;const msgs=await api("/api/conversations/"+conv);const t=$("thread");t.innerHTML="";
+  msgs.filter(m=>m.role==="user"||m.role==="assistant").forEach(m=>appendMsg(m.role,m.content));
+}
+function appendMsg(role,text){
+  const d=document.createElement("div");d.className="msg "+role;
+  d.innerHTML=`<div class="who">${role==="user"?"you":"sabaguy"}</div><pre>${text.replace(/</g,"&lt;")}</pre>`;
+  $("thread").appendChild(d);d.scrollIntoView({block:"end"});
+}
+
+async function loadModels(){
+  const list=await api("/api/models");const sel=$("model");sel.innerHTML='<option value="">auto</option>';
+  list.forEach(m=>{if(m.id){const o=document.createElement("option");o.value=m.provider==="lmstudio"?"lmstudio:"+m.id:m.id;o.textContent=(m.provider==="lmstudio"?"local · ":"")+m.id;sel.appendChild(o)}});
+}
+async function loadTtsModels(){
+  const sel=$("ttsModel");sel.innerHTML="";
+  ["kokoro-multi-fp32|Kokoro multilingual","kokoro-en-int8|Kokoro English","vits-ljs|VITS LJSpeech"].forEach(s=>{const[id,label]=s.split("|");const o=document.createElement("option");o.value=id;o.textContent=label;sel.appendChild(o)});
+}
+async function loadMem(){
+  const list=await api("/api/memories");const el=$("memList");el.innerHTML="";
+  list.forEach(m=>{const d=document.createElement("div");d.className="msg";d.innerHTML=`<pre>${m.text}</pre><span class="small">${m.pinned?"pinned":""}</span>`;el.appendChild(d)});
+}
+$("memAdd").onclick=async()=>{const t=$("memText").value.trim();if(!t)return;await api("/api/memories",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t})});$("memText").value="";await loadMem()};
+
+function openWs(){
+  if(ws)ws.close();ws=new WebSocket(wsbase());
+  ws.onmessage=e=>{
+    const ev=JSON.parse(e.data);const d=ev.data||{};
+    if(ev.kind==="token"){
+      if(!streamingEl){streamingEl=document.createElement("div");streamingEl.className="msg assistant";streamingEl.innerHTML='<div class="who">sabaguy</div><pre></pre>';$("thread").appendChild(streamingEl);stream=""}
+      stream+=d.delta;streamingEl.querySelector("pre").textContent=stream;
+      streamingEl.scrollIntoView({block:"end"});
+    }else if(ev.kind==="run_state"&&(d.state==="finished"||d.state==="error")){
+      streamingEl=null;stream="";loadThread();speakOnCall();
+    }
+  };
+  ws.onclose=()=>{$("status").textContent="reconnecting…";setTimeout(openWs,2000)};
+}
+
+$("send").onclick=send;
+$("input").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}};
+async function send(){
+  const text=$("input").value.trim();if(!text&&!attachments.length)return;
+  if(!conv){const r=await api("/api/conversations",{method:"POST"});conv=r.id}
+  appendMsg("user",text||"(attachment)");
+  if(ws.readyState!==1){openWs();await new Promise(r=>setTimeout(r,300))}
+  ws.send(JSON.stringify({conversation:conv,text,call:false,images:attachments.filter(a=>a.startsWith("data:image")),audio:[]}));
+  $("input").value="";attachments=[];$("attachInfo").textContent="";
+}
+
+$("attachBtn").onclick=()=>$("file").click();
+$("file").onchange=async()=>{
+  const f=$("file").files[0];if(!f)return;
+  const buf=await f.arrayBuffer();
+  const r=await fetch(base()+`/api/attachment?conversation=${conv}&name=${encodeURIComponent(f.name)}&mime=${encodeURIComponent(f.type||"application/octet-stream")}`,{method:"POST",headers:auth(),body:buf});
+  const data=await r.json();if(data.dataUrl)attachments.push(data.dataUrl);
+  $("attachInfo").textContent=`attached: ${f.name}`;$("file").value="";
+};
+
+// ---- Call: phone camera + mic, processing on the PC ----
+async function startCam(){
+  try{
+    if(callStream)callStream.getTracks().forEach(t=>t.stop());
+    callStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:true});
+    $("cam").srcObject=callStream;
+  }catch(e){$("callNote").textContent="camera/mic error: "+e.message}
+}
+$("flipBtn").onclick=()=>{facing=facing==="user"?"environment":"user";startCam()};
+$("micBtn").onclick=()=>{micActive?stopTalk():startTalk()};
+
+let recorder=null,chunks=[];
+async function startTalk(){
+  await startCam();if(!callStream)return;
+  micActive=true;$("micBtn").textContent="Stop & send";$("caption").textContent="listening…";
+  chunks=[];const audio=new MediaStream(callStream.getAudioTracks());
+  recorder=new MediaRecorder(audio);recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=async()=>{
+    const blob=new Blob(chunks,{type:recorder.mimeType||"audio/webm"});
+    try{
+      const r=await fetch(base()+"/api/stt",{method:"POST",headers:auth(),body:await blob.arrayBuffer()});
+      const data=await r.json();const text=(data.text||"").trim();
+      $("caption").textContent=text||"(nothing heard)";
+      if(text){if(!conv){const c=await api("/api/conversations",{method:"POST"});conv=c.id}
+        ws.send(JSON.stringify({conversation:conv,text,call:true,images:[]}));}
+    }catch(e){$("caption").textContent="STT error: "+e.message}
+  };
+  recorder.start();
+}
+function stopTalk(){if(recorder&&recorder.state!=="inactive")recorder.stop();micActive=false;$("micBtn").textContent="Start talking";if(callStream)callStream.getTracks().forEach(t=>t.stop())}
+
+$("disconnect").onclick=()=>{token="";localStorage.removeItem("sab.token");if(ws)ws.close();$("status").textContent="offline";setTab("pair")};
+
+// Speak assistant text when it finishes on a call.
+let lastSpoken = "";
+async function speakOnCall(){
+  if(!$("call").classList.contains("active") || !conv) return;
+  try{
+    const msgs = await api("/api/conversations/"+conv);
+    const last = [...msgs].reverse().find(m=>m.role==="assistant" && m.content.trim());
+    if(last && last.content !== lastSpoken){
+      lastSpoken = last.content;
+      const r = await fetch(base()+"/api/tts",{method:"POST",headers:{...auth(),"Content-Type":"application/json"},body:JSON.stringify({text:last.content,modelId:$("ttsModel").value})});
+      const d = await r.json();
+      if(d.url) new Audio(d.url).play().catch(()=>{});
+    }
+  }catch(e){/* ignore playback errors */}
+}
+
+// Boot on load if already paired.
+if(token&&host){
+  $("host").value=host;$("port").value=port;
+  $("status").textContent="reconnecting…";
+  boot().catch(e=>note("pairErr",e.message,true));
+  setTab(localStorage.getItem("sab.tab")||"chat");
+}else{
+  $("host").value=host;$("port").value=port;setTab("pair");
+}
+</script>
+</body>
+</html>

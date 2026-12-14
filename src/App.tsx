@@ -508,7 +508,7 @@ export default function App() {
           ))}
         </div>
         <div className="sidebar-foot">
-          <span>ctrl+n new · ctrl+\ panel · v2.5.1</span>
+          <span>ctrl+n new · ctrl+\ panel · v2.5.2</span>
         </div>
       </aside>
 

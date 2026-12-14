@@ -14,6 +14,7 @@ pub struct AppConfig {
     pub files: FilesConfig,
     pub proactive: ProactiveConfig,
     pub startup: StartupConfig,
+    pub link: LinkConfig,
     pub mcp: McpConfig,
     pub ui: UiConfig,
 }
@@ -297,6 +298,27 @@ pub struct ProactiveConfig {
     pub max_runs_per_hour: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkConfig {
+    /// Serve the mobile link server (Android app connects over LAN).
+    pub enabled: bool,
+    /// Password the user types on PC and mobile to pair. Empty disables pairing.
+    pub password: String,
+    /// TCP port for the link server.
+    pub port: u16,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            password: String::new(),
+            port: 7357,
+        }
+    }
+}
+
 impl Default for ProactiveConfig {
     fn default() -> Self {
         Self {
@@ -403,6 +425,8 @@ pub struct ConfigTemplate {
     #[serde(default)]
     startup: StartupConfig,
     #[serde(default)]
+    link: LinkConfig,
+    #[serde(default)]
     mcp: McpConfig,
     #[serde(default)]
     ui: UiConfig,
@@ -419,6 +443,7 @@ impl From<ConfigTemplate> for AppConfig {
             files: t.files,
             proactive: t.proactive,
             startup: t.startup,
+            link: t.link,
             mcp: t.mcp,
             ui: t.ui,
         }

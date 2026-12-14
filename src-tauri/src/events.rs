@@ -9,9 +9,7 @@ pub const EVENT_NAME: &str = "harness://event";
 pub struct HarnessEvent {
     pub kind: String,
     pub data: serde_json::Value,
-}
-
-impl HarnessEvent {
+}impl HarnessEvent {
     pub fn new(kind: impl Into<String>, data: serde_json::Value) -> Self {
         Self {
             kind: kind.into(),
@@ -22,15 +20,19 @@ impl HarnessEvent {
 
 pub struct EventBus {
     app: AppHandle,
+    /// Fan-out for the mobile link server (WebSocket subscribers).
+    pub broadcast: tokio::sync::broadcast::Sender<HarnessEvent>,
 }
 
 impl EventBus {
     pub fn new(app: AppHandle) -> Self {
-        Self { app }
+        let (broadcast, _rx) = tokio::sync::broadcast::channel(512);
+        Self { app, broadcast }
     }
 
     pub fn emit(&self, event: HarnessEvent) {
-        let _ = self.app.emit(EVENT_NAME, event);
+        let _ = self.app.emit(EVENT_NAME, event.clone());
+        let _ = self.broadcast.send(event);
     }
 
     pub fn token(&self, conversation: &str, run_id: &str, delta: &str) {
