@@ -1,19 +1,17 @@
-// Local speech engines and their model catalog.
+// Speech engines.
 //
-// Models live in the app's on-disk store (<data dir>/models), served to the
-// WebView through the model:// protocol (http://model.localhost). The speech
-// model manager installs, selects and deletes them; engines load lazily.
-//
-// STT: ruNNtime zoo (Whisper multilingual, Moonshine / Moonshine Live English).
-// TTS: Kokoro-82M via kokoro-js with multilingual voices.
+// STT: ruNNtime zoo (Whisper multilingual / Moonshine) with models served from
+//      the on-disk model store.
+// TTS: sherpa-onnx native runtime (Piper/VITS voices) running in the Rust
+//      backend with multi-threaded inference - no WASM, no UI stalls. Voice
+//      models are downloaded into the model store and managed in-app.
 
-import { KokoroTTS, TextSplitterStream, env } from "kokoro-js";
+import { invoke } from "@tauri-apps/api/core";
 import { initRunntime } from "runntime/core";
 import { createSpeechToText } from "runntime/zoo";
+import { stripMarkdown } from "./audio";
 
 export const MODEL_ORIGIN = "http://model.localhost";
-const KOKORO_MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
-const KOKORO_DIR = `kokoro/${KOKORO_MODEL_ID}`;
 
 export function modelUrl(path: string): string {
   return `${MODEL_ORIGIN}/${path}`;
@@ -22,7 +20,7 @@ export function modelUrl(path: string): string {
 export interface SpeechFile {
   /// Where the file lives in the model store.
   path: string;
-  /// Remote source (Hugging Face).
+  /// Remote source.
   url?: string;
   /// Copy embedded in the app binary (asset key under the frontend dist).
   bundled?: string;
@@ -36,8 +34,9 @@ export interface SpeechModelOption {
   languages: string;
   description: string;
   arch?: "whisper" | "moonshine" | "moonshine-streaming";
-  dtype?: "q8" | "fp16" | "fp32";
   files: SpeechFile[];
+  /// This entry is a .tar.bz2 archive extracted into `archiveDir`.
+  archiveDir?: string;
   /// Known approximate size in MB (actual sizes come from the store).
   sizeMB?: number;
 }
@@ -45,7 +44,7 @@ export interface SpeechModelOption {
 const WHISPER = "https://huggingface.co/software-mansion/runntime-whisper/resolve/main";
 const MOONSHINE = "https://huggingface.co/software-mansion/runntime-moonshine/resolve/main";
 const MOONSHINE_LIVE = "https://huggingface.co/software-mansion/runntime-moonshine-streaming/resolve/main";
-const KOKORO = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main";
+const SHERPA_TTS = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models";
 
 export const STT_MODELS: SpeechModelOption[] = [
   {
@@ -72,16 +71,8 @@ export const STT_MODELS: SpeechModelOption[] = [
     arch: "whisper",
     sizeMB: 101,
     files: [
-      {
-        path: "whisper-base/model.safetensors",
-        url: `${WHISPER}/base/int8/model.safetensors`,
-        bundled: "runntime-models/whisper-base/model.safetensors",
-      },
-      {
-        path: "whisper-base/tokenizer.json",
-        url: `${WHISPER}/tokenizer.json`,
-        bundled: "runntime-models/whisper-base/tokenizer.json",
-      },
+      { path: "whisper-base/model.safetensors", url: `${WHISPER}/base/int8/model.safetensors` },
+      { path: "whisper-base/tokenizer.json", url: `${WHISPER}/tokenizer.json` },
     ],
   },
   {
@@ -129,61 +120,56 @@ export const STT_MODELS: SpeechModelOption[] = [
   },
 ];
 
-const kokoroShared: SpeechFile[] = [
-  { path: `${KOKORO_DIR}/config.json`, bundled: `${KOKORO_DIR}/config.json` },
-  { path: `${KOKORO_DIR}/tokenizer.json`, bundled: `${KOKORO_DIR}/tokenizer.json` },
-  { path: `${KOKORO_DIR}/tokenizer_config.json`, bundled: `${KOKORO_DIR}/tokenizer_config.json` },
-];
-
+/// Native voice models (sherpa-onnx). Archives are extracted into the model
+/// store by the speech model manager.
 export const TTS_MODELS: SpeechModelOption[] = [
   {
-    id: "kokoro-q8",
-    label: "Kokoro 82M · q8",
-    kind: "tts",
-    mode: "light",
-    languages: "8 languages",
-    description: "Default voice model: fast, small, multilingual voices.",
-    dtype: "q8",
-    sizeMB: 89,
-    files: [
-      ...kokoroShared,
-      {
-        path: `${KOKORO_DIR}/onnx/model_quantized.onnx`,
-        url: `${KOKORO}/onnx/model_quantized.onnx`,
-        bundled: `${KOKORO_DIR}/onnx/model_quantized.onnx`,
-      },
-    ],
-  },
-  {
-    id: "kokoro-fp16",
-    label: "Kokoro 82M · fp16",
+    id: "kokoro-multi-fp32",
+    label: "Kokoro · Multilingual",
     kind: "tts",
     mode: "balanced",
     languages: "8 languages",
-    description: "Higher fidelity voices, roughly double the memory.",
-    dtype: "fp16",
-    sizeMB: 163,
+    description:
+      "Full-precision Kokoro with 103 voices (English, Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese). Fast on CPU.",
     files: [
-      ...kokoroShared,
-      { path: `${KOKORO_DIR}/onnx/model_fp16.onnx`, url: `${KOKORO}/onnx/model_fp16.onnx` },
+      {
+        path: "tts/kokoro-multi-fp32/kokoro-multi-lang-v1_1.tar.bz2",
+        url: `${SHERPA_TTS}/kokoro-multi-lang-v1_1.tar.bz2`,
+      },
     ],
+    archiveDir: "tts/kokoro-multi-fp32",
+    sizeMB: 348,
   },
   {
-    id: "kokoro-fp32",
-    label: "Kokoro 82M · fp32",
+    id: "vits-ljs",
+    label: "VITS · LJSpeech",
     kind: "tts",
     mode: "quality",
-    languages: "8 languages",
-    description: "Full precision. Best quality, slowest and largest.",
-    dtype: "fp32",
-    sizeMB: 326,
+    languages: "English",
+    description:
+      "A different neural voice family (VITS, LJSpeech). Very fast on CPU, single voice.",
+    files: [{ path: "tts/vits-ljs/vits-ljs.tar.bz2", url: `${SHERPA_TTS}/vits-ljs.tar.bz2` }],
+    archiveDir: "tts/vits-ljs",
+    sizeMB: 104,
+  },  {
+    id: "kokoro-en-int8",
+    label: "Kokoro · English (int8)",
+    kind: "tts",
+    mode: "light",
+    languages: "English",
+    description:
+      "Smaller download with 11 English voices. Quantized models can be slower on CPUs without int8 acceleration.",
     files: [
-      ...kokoroShared,
-      { path: `${KOKORO_DIR}/onnx/model.onnx`, url: `${KOKORO}/onnx/model.onnx` },
+      {
+        path: "tts/kokoro-en-int8/kokoro-int8-en-v0_19.tar.bz2",
+        url: `${SHERPA_TTS}/kokoro-int8-en-v0_19.tar.bz2`,
+      },
+      { path: "tts/kokoro-en-int8/lexicon-us-en.txt", bundled: "tts/lexicon-us-en.txt" },
     ],
+    archiveDir: "tts/kokoro-en-int8",
+    sizeMB: 98,
   },
 ];
-
 export function catalog(kind: "stt" | "tts"): SpeechModelOption[] {
   return kind === "stt" ? STT_MODELS : TTS_MODELS;
 }
@@ -192,7 +178,7 @@ export function selectedId(kind: "stt" | "tts"): string {
   const stored = localStorage.getItem(`sabaguy.${kind}Model`);
   const list = catalog(kind);
   if (stored && list.some((m) => m.id === stored)) return stored;
-  return kind === "stt" ? "whisper-base" : "kokoro-q8";
+  return kind === "stt" ? "whisper-base" : "kokoro-multi-fp32";
 }
 
 export function selectedOption(kind: "stt" | "tts"): SpeechModelOption {
@@ -203,7 +189,14 @@ export function selectedOption(kind: "stt" | "tts"): SpeechModelOption {
 export function selectModel(kind: "stt" | "tts", id: string): void {
   localStorage.setItem(`sabaguy.${kind}Model`, id);
   if (kind === "stt") sttPromise = null;
-  else ttsPromise = null;
+}
+
+export function ttsProvider(modelId: string): string {
+  return localStorage.getItem(`sabaguy.ttsProvider.${modelId}`) ?? "cpu";
+}
+
+export function setTtsProvider(modelId: string, provider: string): void {
+  localStorage.setItem(`sabaguy.ttsProvider.${modelId}`, provider);
 }
 
 export const STT_LANGUAGES: { code: string; label: string }[] = [
@@ -225,72 +218,11 @@ export const STT_LANGUAGES: { code: string; label: string }[] = [
   { code: "zh", label: "Chinese" },
 ];
 
-export interface VoiceOption {
-  id: string;
-  label: string;
-  language: string;
-}
-
-export const KOKORO_VOICES: VoiceOption[] = [
-  { id: "af_heart", label: "Heart", language: "English (US)" },
-  { id: "am_michael", label: "Michael", language: "English (US)" },
-  { id: "pf_dora", label: "Dora", language: "Portuguese" },
-  { id: "ef_dora", label: "Dora", language: "Spanish" },
-  { id: "ff_siwis", label: "Siwis", language: "French" },
-  { id: "hf_alpha", label: "Alpha", language: "Hindi" },
-  { id: "if_sara", label: "Sara", language: "Italian" },
-  { id: "jf_alpha", label: "Alpha", language: "Japanese" },
-  { id: "zf_xiaobei", label: "Xiaobei", language: "Chinese" },
-];
-
 // ---------------------------------------------------------------------------
-// Text to speech (Kokoro)
+// Text to speech (native sherpa-onnx in the Rust backend)
 // ---------------------------------------------------------------------------
 
-let ttsPromise: Promise<KokoroTTS> | null = null;
-
-export function ttsReady(): Promise<KokoroTTS> {
-  if (!ttsPromise) {
-    ttsPromise = (async () => {
-      // kokoro-js only types the subset of env it re-exports; the fields below
-      // exist on the transformers.js env object it wraps.
-      const tfEnv = env as unknown as {
-        allowRemoteModels: boolean;
-        allowLocalModels: boolean;
-        localModelPath: string;
-      };
-      tfEnv.allowRemoteModels = false;
-      tfEnv.allowLocalModels = true;
-      tfEnv.localModelPath = `${MODEL_ORIGIN}/kokoro/`;
-
-      // kokoro-js fetches voices from a fixed Hugging Face URL through the
-      // Cache API. Pre-fill that cache from the bundled voice files.
-      try {
-        const cache = await caches.open("kokoro-voices");
-        for (const voice of KOKORO_VOICES) {
-          const remote = `https://huggingface.co/${KOKORO_MODEL_ID}/resolve/main/voices/${voice.id}.bin`;
-          if (await cache.match(remote)) continue;
-          const local = await fetch(`/kokoro/voices/${voice.id}.bin`);
-          if (local.ok) {
-            await cache.put(remote, new Response(await local.arrayBuffer()));
-          }
-        }
-      } catch {
-        /* cache unavailable: voices fall back to the network */
-      }
-
-      const option = selectedOption("tts");
-      return KokoroTTS.from_pretrained(KOKORO_MODEL_ID, {
-        dtype: (option.dtype ?? "q8") as never,
-        device: "wasm",
-      });
-    })();
-    ttsPromise.catch(() => {
-      ttsPromise = null;
-    });
-  }
-  return ttsPromise;
-}
+export type TtsMode = "finish" | "paragraphs" | "phrases";
 
 export interface SpeakCallbacks {
   onSegment?: (text: string) => void;
@@ -298,101 +230,119 @@ export interface SpeakCallbacks {
   onError?: (message: string) => void;
 }
 
-/// Streams text into Kokoro and plays the audio sentence by sentence.
-export class KokoroSpeaker {
-  private splitter = new TextSplitterStream();
-  private voice: string;
-  private callbacks: SpeakCallbacks;
-  private ctx: AudioContext | null = null;
-  private queue: Float32Array[] = [];
-  private playing = false;
-  private stopped = false;
-  private closed = false;
-
-  constructor(voice: string, callbacks: SpeakCallbacks = {}) {
-    this.voice = voice;
-    this.callbacks = callbacks;
-    void this.start();
+/// Split a reply according to the user's speech granularity.
+export function splitForMode(text: string, mode: TtsMode): string[] {
+  const clean = stripMarkdown(text).replace(/[ \t]+/g, " ").trim();
+  if (!clean) return [];
+  if (mode === "finish") return [clean];
+  if (mode === "paragraphs") {
+    return clean
+      .split(/\n\s*\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
   }
-
-  private async start(): Promise<void> {
-    try {
-      const tts = await ttsReady();
-      if (this.stopped) return;
-      const stream = tts.stream(this.splitter, { voice: this.voice as never });
-      for await (const chunk of stream) {
-        if (this.stopped) break;
-        this.callbacks.onSegment?.(chunk.text);
-        this.queue.push(chunk.audio.audio as Float32Array);
-        this.pump();
-      }
-      this.callbacks.onEnd?.();
-    } catch (e) {
-      this.callbacks.onError?.(String(e));
+  // phrases: sentence-ish units, merged when very short.
+  const raw = clean.split(/(?<=[.!?…;:])\s+/);
+  const out: string[] = [];
+  let current = "";
+  for (const part of raw) {
+    current = current ? `${current} ${part}` : part;
+    if (current.length >= 40) {
+      out.push(current);
+      current = "";
     }
   }
-
-  push(delta: string): void {
-    if (!this.closed) this.splitter.push(delta);
-  }
-
-  flush(): void {
-    if (!this.closed) this.splitter.flush();
-  }
-
-  stop(): void {
-    this.stopped = true;
-    this.closed = true;
-    this.queue = [];
-    try {
-      this.splitter.close();
-    } catch {
-      /* already closed */
-    }
-    this.ctx?.close().catch(() => {});
-    this.ctx = null;
-  }
-
-  private pump(): void {
-    if (this.playing || this.queue.length === 0) return;
-    this.playing = true;
-    this.ctx ??= new AudioContext();
-    const ctx = this.ctx;
-    const playNext = async () => {
-      const samples = this.queue.shift();
-      if (!samples || this.stopped) {
-        this.playing = false;
-        return;
-      }
-      // A context created outside a gesture starts suspended and plays silence.
-      if (ctx.state === "suspended") {
-        await ctx.resume().catch(() => {});
-      }
-      const buffer = ctx.createBuffer(1, samples.length, 24_000);
-      buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(ctx.destination);
-      source.onended = () => void playNext();
-      source.start();
-    };
-    void playNext();
-  }
+  if (current.trim()) out.push(current.trim());
+  return out;
 }
 
-let singleton: KokoroSpeaker | null = null;
+interface SynthesisResult {
+  path: string;
+  url: string;
+  sampleRate: number;
+  durationMs: number;
+  provider: string;
+}
+
+let activeStop: (() => void) | null = null;
+
+/// Stop any speech currently playing or being synthesized.
+export function stopSpeech(): void {
+  activeStop?.();
+  activeStop = null;
+}
+
+// The native runtime writes the WAV into the model store; the model:// protocol
+// serves it to the WebView.
+async function synthesize(
+  text: string,
+  modelId: string,
+  speakerId: number
+): Promise<SynthesisResult> {
+  return invoke<SynthesisResult>("tts_speak", {
+    text,
+    modelId,
+    speakerId,
+    speed: 1.0,
+    provider: ttsProvider(modelId),
+  });
+}
+
+/// Speak the whole text as one job: synthesis runs ahead of playback.
+export async function speakText(
+  text: string,
+  modelId: string,
+  mode: TtsMode,
+  callbacks: SpeakCallbacks = {}
+): Promise<void> {
+  stopSpeech();
+  const chunks = splitForMode(text, mode);
+  if (chunks.length === 0) return;
+  const speakerId = Number(localStorage.getItem(`sabaguy.ttsSpeaker.${modelId}`) ?? 0);
+
+  let stopped = false;
+  const queue: string[] = [];
+  let playing = false;
+  let current: HTMLAudioElement | null = null;
+  activeStop = () => {
+    stopped = true;
+    queue.length = 0;
+    current?.pause();
+  };
+
+  const playNext = async () => {
+    if (playing) return;
+    playing = true;
+    while (queue.length > 0 && !stopped) {
+      const url = queue.shift()!;
+      current = new Audio(url);
+      await new Promise<void>((resolve) => {
+        const audio = current!;
+        audio.onended = () => resolve();
+        audio.onerror = () => resolve();
+        audio.play().catch(() => resolve());
+      });
+    }
+    playing = false;
+  };
+
+  try {
+    for (const chunk of chunks) {
+      if (stopped) return;
+      callbacks.onSegment?.(chunk);
+      const result = await synthesize(chunk, modelId, speakerId);
+      queue.push(result.url);
+      void playNext();
+    }
+    callbacks.onEnd?.();
+  } catch (e) {
+    callbacks.onError?.(String(e));
+  }
+}
 
 /// One-shot speech for the chat speak toggle.
-export function speakWithKokoro(text: string, voice = "af_heart"): void {
-  singleton?.stop();
-  singleton = new KokoroSpeaker(voice);
-  singleton.push(text);
-  singleton.flush();
-}
-
-export function stopKokoro(): void {
-  singleton?.stop();
-  singleton = null;
+export function speakWithNative(text: string, modelId = selectedId("tts")): void {
+  void speakText(text, modelId, "finish");
 }
 
 // ---------------------------------------------------------------------------
@@ -478,15 +428,13 @@ export function resampleTo16k(input: Float32Array, fromRate: number): Float32Arr
 }
 
 /// Opens the microphone, streams 16 kHz samples into the selected model and
-/// reports partial transcripts. Auto-sends after ~1.5 s of silence.
+/// reports partial transcripts. Auto-sends after ~2.2 s of silence.
 export async function startListening(options: ListenOptions): Promise<ListenHandle> {
   options.onStatus?.("loading speech model…");
   const stt = await sttReady();
-  options.onStatus?.("model ready · opening microphone…");
   // Use the default sample rate: forcing 16 kHz can silence a MediaStream
-  // source on some Chromium builds. Resample to the 16 kHz the model wants.
+  // source on some Chromium builds. Resample in JS instead.
   const ctx = new AudioContext();
-  // A suspended context never fires onaudioprocess, so no samples would flow.
   if (ctx.state === "suspended") await ctx.resume().catch(() => {});
   const media = await navigator.mediaDevices.getUserMedia({ audio: true });
   const source = ctx.createMediaStreamSource(media);
@@ -568,8 +516,7 @@ export async function startListening(options: ListenOptions): Promise<ListenHand
     stt.streamInsert(resampleTo16k(samples, inputRate));
     let sum = 0;
     for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
-    const rms = Math.sqrt(sum / samples.length);
-    if (rms > 0.02) {
+    if (Math.sqrt(sum / samples.length) > 0.02) {
       spoke = true;
       lastVoice = performance.now();
     }
@@ -579,10 +526,4 @@ export async function startListening(options: ListenOptions): Promise<ListenHand
   raf = requestAnimationFrame(tick);
 
   return { stop: finish };
-}
-// Exported for a quick sanity test; the app itself uses it above.
-export function _resampleTest(): boolean {
-  const input = new Float32Array(4800).fill(0.5); // 100 ms at 48 kHz
-  const out = resampleTo16k(input, 48_000);
-  return out.length === 1600 && Math.abs(out[10] - 0.5) < 0.01;
 }

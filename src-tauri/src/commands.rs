@@ -35,6 +35,7 @@ pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState
     let orchestrator = Arc::new(Orchestrator::new());
     let computer = Arc::new(ComputerState::default());
     let browser = Arc::new(crate::tools::browser::BrowserState::new());
+    let tts = Arc::new(crate::tts::TtsEngine::new());
     let web = Arc::new(WebModule::new(&cfg));
     let mcp = Arc::new(McpHost::new(cfg.mcp.servers.clone()));
 
@@ -51,6 +52,7 @@ pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState
         orchestrator,
         computer,
         browser,
+        tts,
         web,
         mcp,
         data_dir: data_dir.to_path_buf(),
@@ -981,6 +983,101 @@ pub fn model_delete(state: S<'_>, path: String) -> Result<(), String> {
     let target = crate::models::safe_join(&root, &path)
         .ok_or_else(|| format!("invalid model path '{path}'"))?;
     std::fs::remove_file(&target).map_err(|e| e.to_string())
+}
+
+/// Extract a downloaded .tar.bz2 voice-model archive into the model store.
+#[tauri::command]
+pub async fn model_extract(state: S<'_>, path: String, dest: String) -> Result<u64, String> {
+    let root = crate::models::models_dir(&state.data_dir);
+    let archive = crate::models::safe_join(&root, &path)
+        .ok_or_else(|| format!("invalid archive path '{path}'"))?;
+    let target = crate::models::safe_join(&root, &dest)
+        .ok_or_else(|| format!("invalid destination '{dest}'"))?;
+    tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+        std::fs::create_dir_all(&target)?;
+        let file = std::fs::File::open(&archive)?;
+        let decoder = bzip2::read::BzDecoder::new(file);
+        let mut tar = tar::Archive::new(decoder);
+        let mut count = 0u64;
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            entry.unpack_in(&target)?;
+            count += 1;
+        }
+        std::fs::remove_file(&archive)?;
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Load a voice model and report its capabilities.
+#[tauri::command]
+pub async fn tts_info(
+    state: S<'_>,
+    model_id: String,
+    provider: Option<String>,
+) -> Result<crate::tts::TtsInfo, String> {
+    let dir = crate::models::models_dir(&state.data_dir)
+        .join("tts")
+        .join(&model_id);
+    if !dir.exists() {
+        return Err(format!("voice model '{model_id}' is not installed"));
+    }
+    let engine = state.tts.clone();
+    let provider = provider.unwrap_or_else(|| "cpu".into());
+    tokio::task::spawn_blocking(move || engine.ensure(&dir, &provider))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Synthesize speech natively and return the WAV file inside the model store.
+#[tauri::command]
+pub async fn tts_speak(
+    state: S<'_>,
+    text: String,
+    model_id: String,
+    speaker_id: Option<i32>,
+    speed: Option<f32>,
+    provider: Option<String>,
+    language: Option<String>,
+) -> Result<Value, String> {
+    let data_dir = state.data_dir.clone();
+    let engine = state.tts.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let dir = crate::models::models_dir(&data_dir)
+            .join("tts")
+            .join(&model_id);
+        let info = engine.ensure(&dir, provider.as_deref().unwrap_or("cpu"))?;
+        let (samples, rate) = engine.synthesize(
+            &text,
+            speed.unwrap_or(1.0),
+            speaker_id.unwrap_or(0),
+            language.as_deref(),
+        )?;
+        let out_dir = crate::models::models_dir(&data_dir).join("_tts");
+        std::fs::create_dir_all(&out_dir)?;
+        let name = format!("{}.wav", uuid::Uuid::new_v4());
+        if !sherpa_onnx::write(
+            &out_dir.join(&name).display().to_string(),
+            &samples,
+            rate as i32,
+        ) {
+            anyhow::bail!("could not write the synthesized audio");
+        }
+        Ok(json!({
+            "path": format!("_tts/{name}"),
+            "url": format!("http://model.localhost/_tts/{name}"),
+            "sampleRate": rate,
+            "durationMs": (samples.len() as f64 / rate.max(1) as f64 * 1000.0) as u64,
+            "provider": info.provider
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

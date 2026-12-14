@@ -4,7 +4,33 @@ use serde_json::{json, Value};
 /// writes responses to stdout, exposing Sabaguy's own tools to external clients.
 /// Enable with `sabaguy.exe --mcp-server`.
 pub fn run_if_requested() -> bool {
-    if !std::env::args().any(|a| a == "--mcp-server") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--g2p-selftest") {
+        let flag = args.iter().position(|a| a == "--g2p-selftest").unwrap();
+        let text = args
+            .get(flag + 1)
+            .cloned()
+            .unwrap_or_else(|| "Hello world".to_string());
+        match crate::g2p::phonemize(&text, "en") {
+            Ok(tokens) => {
+                println!("{}", tokens.join(" "));
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("phonemize failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }    if args.iter().any(|a| a == "--tts-selftest") {
+        match tts_selftest(&args) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("tts selftest failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if !args.iter().any(|a| a == "--mcp-server") {
         return false;
     }
     match run_stdio_server() {
@@ -16,6 +42,52 @@ pub fn run_if_requested() -> bool {
             std::process::exit(1);
         }
     }
+}
+
+/// Headless check of the native TTS engine: load a voice and synthesize a line.
+/// Usage: sabaguy.exe --tts-selftest [model-id] [provider]
+fn tts_selftest(args: &[String]) -> anyhow::Result<()> {
+    let flag = args
+        .iter()
+        .position(|a| a == "--tts-selftest")
+        .expect("flag present");
+    let model_id = args
+        .get(flag + 1)
+        .cloned()
+        .unwrap_or_else(|| "piper-en-lessac".to_string());
+    let provider = args.get(flag + 2).cloned().unwrap_or_else(|| "cpu".to_string());
+    let data_dir = dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("sabaguy");
+    let dir = data_dir.join("models").join("tts").join(&model_id);
+    if !dir.exists() {
+        anyhow::bail!("voice model not installed at {}", dir.display());
+    }
+    let engine = crate::tts::TtsEngine::new();
+    let info = engine.ensure(&dir, &provider)?;
+    println!(
+        "model loaded: {} Hz, {} speaker(s), provider {}",
+        info.sample_rate, info.num_speakers, info.provider
+    );
+    let started = std::time::Instant::now();
+    let text = std::env::var("SABAGUY_TTS_TEXT")
+        .unwrap_or_else(|_| "Hello from Sabaguy. This is a native speech test.".to_string());
+    // Run on a large stack: ONNX inference can recurse deeply.
+    let engine = std::sync::Arc::new(engine);
+    let text_clone = text.clone();
+    let (samples, rate) = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || engine.synthesize(&text_clone, 1.0, 0, std::env::var("SABAGUY_TTS_LANG").ok().as_deref()))
+        .expect("spawn")
+        .join()
+        .expect("join")?;
+    let seconds = samples.len() as f64 / rate as f64;
+    println!(
+        "synthesized {:.2}s of audio in {:?}",
+        seconds,
+        started.elapsed()
+    );
+    Ok(())
 }
 
 fn run_stdio_server() -> anyhow::Result<()> {

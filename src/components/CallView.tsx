@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type Message } from "../api";
 import {
-  KOKORO_VOICES,
-  KokoroSpeaker,
+  speakText,
   startListening,
   STT_LANGUAGES,
-  stopKokoro,
+  stopSpeech,
   selectedOption,
-  ttsReady,
+  selectedId,
+  selectModel,
+  TTS_MODELS,
   type ListenHandle,
+  type TtsMode,
 } from "../speech";
 import { OVERLAY_TEMPLATES, Tracker, type Landmark, type TrackFrame } from "../tracking";
 import { MessageBody, sanitizeSvg } from "./UiBlocks";
@@ -99,7 +101,6 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
   const rafRef = useRef<number>(0);
   const lastPostedRef = useRef<number>(0);
   const captionTimer = useRef<number | undefined>(undefined);
-  const speakerRef = useRef<KokoroSpeaker | null>(null);
   const spokenRef = useRef(0);
   const listenRef = useRef<ListenHandle | null>(null);
   const wordTimerRef = useRef<number | undefined>(undefined);
@@ -125,16 +126,24 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
   const [overlayEditing, setOverlayEditing] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [overlayFiles, setOverlayFiles] = useState<string[]>([]);
-  const [voice, setVoice] = useState(
-    () => localStorage.getItem("sabaguy.callVoice") ?? "af_heart"
+  const [ttsModel, setTtsModel] = useState(() => selectedId("tts"));
+  const [speaker, setSpeaker] = useState(
+    () => localStorage.getItem(`sabaguy.ttsSpeaker.${selectedId("tts")}`) ?? "0"
+  );
+
+  useEffect(() => {
+    setSpeaker(localStorage.getItem(`sabaguy.ttsSpeaker.${ttsModel}`) ?? "0");
+  }, [ttsModel]);
+  const [ttsMode, setTtsMode] = useState<TtsMode>(
+    () => (localStorage.getItem("sabaguy.ttsMode") as TtsMode) ?? "phrases"
   );
   const [language, setLanguage] = useState(
     () => localStorage.getItem("sabaguy.callLanguage") ?? "en"
   );
 
   useEffect(() => {
-    localStorage.setItem("sabaguy.callVoice", voice);
-  }, [voice]);
+    localStorage.setItem("sabaguy.ttsMode", ttsMode);
+  }, [ttsMode]);
 
   useEffect(() => {
     localStorage.setItem("sabaguy.callLanguage", language);
@@ -225,10 +234,13 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
     return () => cancelAnimationFrame(rafRef.current);
   }, [trackingReady]);
 
-  // Streaming TTS: Kokoro speaks sentence by sentence as text arrives; the
-  // caption walks through the words while the audio plays.
+  // Speak only when the reply is finished (no realtime TTS), as one job.
   useEffect(() => {
-    const speaker = new KokoroSpeaker(voice || "af_heart", {
+    if (!ttsOn || running) return;
+    const last = [...messages].reverse().find((m) => m.role === "assistant");
+    if (!last || last.id <= spokenRef.current || !last.content.trim()) return;
+    spokenRef.current = last.id;
+    void speakText(last.content, ttsModel, ttsMode, {
       onSegment: (segment) => {
         showCaption({ role: "ai", text: segment }, 20_000);
         window.clearInterval(wordTimerRef.current);
@@ -245,25 +257,7 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
       },
       onError: (message) => setNotice(`Voice: ${message}`),
     });
-    speakerRef.current = speaker;
-    return () => {
-      speaker.stop();
-      window.clearInterval(wordTimerRef.current);
-    };
-  }, [voice, showCaption]);
-
-  // Speak only when the reply is finished (no realtime TTS).
-  useEffect(() => {
-    if (!ttsOn || running) return;
-    const last = [...messages].reverse().find((m) => m.role === "assistant");
-    if (!last || last.id <= spokenRef.current || !last.content.trim()) return;
-    spokenRef.current = last.id;
-    const speaker = speakerRef.current;
-    if (speaker) {
-      speaker.push(last.content);
-      speaker.flush();
-    }
-  }, [messages, running, ttsOn]);
+  }, [messages, running, ttsOn, ttsModel, ttsMode, showCaption]);
 
   // Overlays the agent wrote are files in the thread workspace.
   useEffect(() => {
@@ -298,9 +292,8 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
       })
       .catch(() => {});
     // Warm the voice model while the call UI opens instead of on first reply.
-    ttsReady().catch((e) => setNotice(`Voice model: ${e}`));
     return () => {
-      stopKokoro();
+      stopSpeech();
       window.clearTimeout(captionTimer.current);
     };
   }, []);
@@ -319,7 +312,7 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
   const listenOnce = async () => {
     if (!micOnRef.current) return;
     try {
-      stopKokoro();
+      stopSpeech();
       setNotice(null);
       showCaption({ role: "user", text: "listening…" }, 60_000);
       const handle = await startListening({
@@ -600,15 +593,40 @@ export function CallView({ conversationId, live, messages, running, onSend, onCl
           </button>
           <select
             className="cat-select"
-            value={voice}
-            onChange={(e) => setVoice(e.target.value)}
-            title="Voice (multilingual, runs locally)"
+            value={ttsModel}
+            onChange={(e) => {
+              setTtsModel(e.target.value);
+              selectModel("tts", e.target.value);
+            }}
+            title="Voice model (runs natively in the app)"
           >
-            {KOKORO_VOICES.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.language} · {v.label}
+            {TTS_MODELS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.languages} · {m.label}
               </option>
             ))}
+          </select>
+          <input
+            type="number"
+            min={0}
+            className="cat-select"
+            style={{ width: 62 }}
+            value={speaker}
+            onChange={(e) => {
+              setSpeaker(e.target.value);
+              localStorage.setItem(`sabaguy.ttsSpeaker.${ttsModel}`, e.target.value);
+            }}
+            title="Voice number for this model"
+          />
+          <select
+            className="cat-select"
+            value={ttsMode}
+            onChange={(e) => setTtsMode(e.target.value as TtsMode)}
+            title="How replies are spoken"
+          >
+            <option value="finish">speak: whole reply</option>
+            <option value="paragraphs">speak: by paragraph</option>
+            <option value="phrases">speak: by phrase</option>
           </select>
           <select
             className="cat-select"

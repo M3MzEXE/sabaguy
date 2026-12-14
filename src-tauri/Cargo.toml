@@ -1,6 +1,6 @@
 [package]
 name = "sabaguy"
-version = "2.5.0"
+version = "2.5.1"
 description = "A local-first personal agent runtime for Windows"
 authors = ["sabaguy"]
 license = "AGPL-3.0-only"
@@ -38,6 +38,10 @@ headless_chrome = "1"
 png = "0.17"
 enigo = "0.2"
 tauri-plugin-single-instance = "2"
+sherpa-onnx = "2.0.4"
+tar = "0.4"
+bzip2 = "0.4"
+piper-plus-g2p = { version = "0.5.4", features = ["bundled-dicts"] }
 
 [features]
 default = ["custom-protocol"]

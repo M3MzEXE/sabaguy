@@ -3,7 +3,7 @@ import { api, type Message } from "../api";
 import { ArtifactPanel, extractArtifacts } from "./Artifacts";
 import { MessageBody } from "./UiBlocks";
 import { startRecording, type Recorder } from "../audio";
-import { speakWithKokoro, stopKokoro } from "../speech";
+import { speakWithNative, stopSpeech } from "../speech";
 
 export type LiveItem =
   | { type: "text"; text: string }
@@ -220,7 +220,7 @@ export function ChatView({
         .replace(/```[\s\S]*?```/g, " code block ")
         .replace(/[#*`>_\[\]()]/g, " ")
         .slice(0, 600);
-      speakWithKokoro(clean);
+      speakWithNative(clean);
     }
   }, [messages, speak]);
 
@@ -243,7 +243,7 @@ export function ChatView({
       return;
     }
     try {
-      stopKokoro(); // barge-in: talking stops the agent voice
+      stopSpeech(); // barge-in: talking stops the agent voice
       recorderRef.current = await startRecording();
       setRecording(true);
     } catch (e) {

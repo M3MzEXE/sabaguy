@@ -2,6 +2,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod events;
+pub mod g2p;
 pub mod harness;
 pub mod llm;
 pub mod logs;
@@ -13,6 +14,7 @@ pub mod skills;
 pub mod startup;
 pub mod store;
 pub mod tools;
+pub mod tts;
 pub mod update;
 pub mod web;
 
@@ -42,6 +44,7 @@ pub struct AppState {
     pub orchestrator: Arc<Orchestrator>,
     pub computer: Arc<ComputerState>,
     pub browser: Arc<tools::browser::BrowserState>,
+    pub tts: Arc<tts::TtsEngine>,
     pub web: Arc<web::WebModule>,
     pub mcp: Arc<mcp::host::McpHost>,
     pub data_dir: std::path::PathBuf,
@@ -141,6 +144,9 @@ pub fn run() {
             commands::models_list,
             commands::model_download,
             commands::model_delete,
+            commands::model_extract,
+            commands::tts_info,
+            commands::tts_speak,
             commands::git_status,
             commands::git_diff,
             commands::git_log,

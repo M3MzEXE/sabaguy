@@ -9,6 +9,13 @@ authorize with your own keys.
 Design language: **Sharp Wabi-Sabi** — squared-off UI, white-based palette, IBM Plex Serif for
 headings, Space Grotesk for body, IBM Plex Mono for labels/code, slow ease-in-out motion.
 
+## What's new in 2.5.1
+
+- Native TTS through sherpa-onnx (Piper/VITS and Kokoro) running multi-threaded in the Rust backend - no WASM stalls in the UI.
+- Verified voice models: Kokoro Multilingual (103 voices, 8 languages), Kokoro English int8, and VITS LJSpeech as a second engine family.
+- Per-model CPU/GPU device choice and a speech mode toggle (whole reply / by paragraph / by phrase), with a voice number picker.
+- Piper voices now phonemize through piper-plus-g2p when the model has no lexicon.
+- The bundled WASM speech models were removed; every model is installed, swapped or deleted from the in-app store.
 ## What's new in 2.5
 
 - Local speech engines with an in-app model manager (Speech settings): Whisper and Moonshine for live captions, Kokoro multilingual voices for replies. Models are stored on disk and can be swapped or deleted at any time.
@@ -177,8 +184,8 @@ npm run tauri build
 This produces the app plus Windows installers:
 
 - `src-tauri/target/release/sabaguy.exe`
-- `src-tauri/target/release/bundle/nsis/Sabaguy_2.5.0_x64-setup.exe` (recommended installer)
-- `src-tauri/target/release/bundle/msi/Sabaguy_2.5.0_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/Sabaguy_2.5.1_x64-setup.exe` (recommended installer)
+- `src-tauri/target/release/bundle/msi/Sabaguy_2.5.1_x64_en-US.msi`
 
 The Settings screen is grouped into tabs (Models, Routing, Web, Agent, Computer, MCP, Paths)
 so every option is at most two clicks away.

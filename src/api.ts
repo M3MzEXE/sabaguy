@@ -81,6 +81,20 @@ export interface OpenRouterModel {
   supportedParameters?: string[];
 }
 
+export interface TtsInfo {
+  sampleRate: number;
+  numSpeakers: number;
+  provider: string;
+}
+
+export interface TtsAudio {
+  path: string;
+  url: string;
+  sampleRate: number;
+  durationMs: number;
+  provider: string;
+}
+
 export interface ModelFile {
   path: string;
   size: number;
@@ -307,6 +321,11 @@ export const api = {
   modelDownload: (path: string, url?: string, bundled?: string) =>
     invoke<number>("model_download", { path, url, bundled }),
   modelDelete: (path: string) => invoke<void>("model_delete", { path }),
+  modelExtract: (path: string, dest: string) => invoke<number>("model_extract", { path, dest }),
+  ttsInfo: (modelId: string, provider?: string) =>
+    invoke<TtsInfo>("tts_info", { modelId, provider }),
+  ttsSpeak: (text: string, modelId: string, speakerId?: number, speed?: number, provider?: string) =>
+    invoke<TtsAudio>("tts_speak", { text, modelId, speakerId, speed, provider }),
   gitStatus: (repo: string) => invoke<GitOutput>("git_status", { repo }),
   gitDiff: (repo: string, file?: string) => invoke<GitOutput>("git_diff", { repo, file }),
   gitLog: (repo: string) => invoke<GitOutput>("git_log", { repo }),
