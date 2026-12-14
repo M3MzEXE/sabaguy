@@ -53,6 +53,8 @@ pub struct AppState {
     pub auto_runs: parking_lot::Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
     /// The user can pause the agent to take control of the browser or terminal.
     pub agent_paused: std::sync::atomic::AtomicBool,
+    /// Handle for the running link server task (restarted when settings change).
+    pub link_handle: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 impl AppState {
@@ -103,13 +105,8 @@ pub fn run() {
 
             scheduler::start(state.clone());
             if state.config.read().link.enabled {
-                let link_state = state.clone();
                 let port = state.config.read().link.port;
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = link::serve(link_state, port).await {
-                        crate::logs::log(format!("link server error: {e}"));
-                    }
-                });
+                *state.link_handle.lock() = Some(link::spawn(state.clone(), port));
             }
             Ok(())
         })

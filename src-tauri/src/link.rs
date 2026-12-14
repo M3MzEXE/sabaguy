@@ -57,6 +57,16 @@ macro_rules! guard {
     };
 }
 
+/// Spawn the link server and return its task handle so it can be restarted
+/// when the user changes link settings at runtime.
+pub fn spawn(app: Arc<AppState>, port: u16) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = serve(app, port).await {
+            crate::logs::log(format!("link server error: {e}"));
+        }
+    })
+}
+
 pub async fn serve(app: Arc<AppState>, port: u16) -> anyhow::Result<()> {
     let state = LinkState {
         app,

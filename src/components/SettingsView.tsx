@@ -23,7 +23,7 @@ const CATEGORY_HELP: Record<Category, string> = {
   agentic: "Tool calling and multi-step tasks.",
 };
 
-type Tab = "models" | "routing" | "speech" | "web" | "agent" | "computer" | "mcp" | "about";
+type Tab = "models" | "routing" | "speech" | "web" | "agent" | "computer" | "mcp" | "link" | "about";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "models", label: "Models" },
@@ -33,6 +33,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "agent", label: "Agent" },
   { id: "computer", label: "Computer" },
   { id: "mcp", label: "MCP" },
+  { id: "link", label: "Mobile link" },
   { id: "about", label: "About" },
 ];
 
@@ -76,6 +77,7 @@ export function SettingsView() {
   const [lmBusy, setLmBusy] = useState<string | null>(null);
   const [lmOutput, setLmOutput] = useState<string | null>(null);
   const [downloadName, setDownloadName] = useState("");
+  const [linkPassword, setLinkPassword] = useState("");
   const [orModels, setOrModels] = useState<OpenRouterModel[]>([]);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState<string | null>(null);
@@ -975,6 +977,63 @@ export function SettingsView() {
         </Section>
       )}
 
+      {tab === "link" && (
+        <Section title="Mobile link" meta={draft.link.running ? "server running" : "off"}>
+          <Notice>
+            Set a password here, then open the Sabaguy app on your phone, enter this PC's
+            address and that password. The phone streams chat, files and calls through this PC.
+          </Notice>
+          <label className="toggle" style={{ marginBottom: 12 }}>
+            <input
+              type="checkbox"
+              checked={draft.link.enabled}
+              onChange={(e) =>
+                setDraft({ ...draft, link: { ...draft.link, enabled: e.target.checked } })
+              }
+            />
+            Enable the mobile link server on this PC
+          </label>
+          <Field
+            label="Link password"
+            help={draft.link.hasPassword ? "A password is set. Enter a new one to replace it." : "Choose a password you will type on the phone."}
+          >
+            <input
+              type="password"
+              placeholder={draft.link.hasPassword ? "•••••••• (saved)" : "choose a password"}
+              value={linkPassword}
+              onChange={(e) => setLinkPassword(e.target.value)}
+            />
+          </Field>
+          <Field label="Port">
+            <input
+              type="number"
+              value={draft.link.port}
+              onChange={(e) =>
+                setDraft({ ...draft, link: { ...draft.link, port: Number(e.target.value) } })
+              }
+            />
+          </Field>
+          <button
+            className="primary"
+            onClick={() =>
+              save({
+                link: {
+                  enabled: draft.link.enabled,
+                  password: linkPassword,
+                  port: draft.link.port,
+                },
+              })
+            }
+          >
+            Save & start link
+          </button>
+          <div className="field-help" style={{ marginTop: 12 }}>
+            On your phone, open the app and enter this PC's local IP and port{" "}
+            <span className="mono">{draft.link.port}</span>. You can find the IP with
+            <span className="mono"> ipconfig</span> on this PC.
+          </div>
+        </Section>
+      )}
       {tab === "about" && (
         <>
           <Section title="Updates" meta={`v${draft.version}`}>

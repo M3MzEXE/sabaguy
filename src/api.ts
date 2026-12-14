@@ -140,6 +140,7 @@ export interface SettingsView {
   };
   startup: { autostart: boolean; mode: "window" | "tray" };
   version: string;
+  link: { enabled: boolean; hasPassword: boolean; port: number; running: boolean };
 }
 
 export interface McpServerStatus {

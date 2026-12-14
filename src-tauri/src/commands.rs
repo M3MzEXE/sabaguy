@@ -58,6 +58,7 @@ pub fn bootstrap(data_dir: &Path, app: AppHandle) -> anyhow::Result<Arc<AppState
         data_dir: data_dir.to_path_buf(),
         auto_runs: parking_lot::Mutex::new(Vec::new()),
         agent_paused: std::sync::atomic::AtomicBool::new(false),
+        link_handle: parking_lot::Mutex::new(None),
     });
 
     crate::tools::register_all(&state.registry, state.clone());
@@ -99,6 +100,7 @@ pub struct SettingsView {
     proactive: crate::config::ProactiveConfig,
     startup: crate::startup::StartupState,
     version: String,
+    link: Value,
 }
 
 fn settings_view(state: &AppState) -> SettingsView {
@@ -136,6 +138,12 @@ fn settings_view(state: &AppState) -> SettingsView {
         proactive: cfg.proactive.clone(),
         startup: crate::startup::state(cfg.startup.mode),
         version: crate::update::CURRENT_VERSION.to_string(),
+        link: json!({
+            "enabled": cfg.link.enabled,
+            "hasPassword": !cfg.link.password.is_empty(),
+            "port": cfg.link.port,
+            "running": state.link_handle.lock().is_some(),
+        }),
     }
 }
 
@@ -159,6 +167,15 @@ pub fn save_config(state: S<'_>, patch: Value) -> Result<SettingsView, String> {
     state.web.update_config(&cfg);
     state.mcp.set_configs(cfg.mcp.servers.clone());
     state.skills.reload().map_err(|e| e.to_string())?;
+
+    // (Re)start the mobile link server when link settings change.
+    if cfg.link.enabled && !cfg.link.password.is_empty() {
+        if state.link_handle.lock().is_none() {
+            *state.link_handle.lock() = Some(crate::link::spawn(state.inner().clone(), cfg.link.port));
+        }
+    } else if let Some(handle) = state.link_handle.lock().take() {
+        handle.abort();
+    }
     Ok(settings_view(&state))
 }
 
@@ -238,6 +255,21 @@ fn merge_patch(cfg: &mut AppConfig, patch: &Value) {
     if let Some(v) = patch.get("files") {
         if let Ok(f) = serde_json::from_value::<crate::config::FilesConfig>(v.clone()) {
             cfg.files = f;
+        }
+    }
+    if let Some(v) = patch.get("link") {
+        if let Some(enabled) = v.get("enabled").and_then(|b| b.as_bool()) {
+            cfg.link.enabled = enabled;
+        }
+        if let Some(password) = v.get("password").and_then(|p| p.as_str()) {
+            if !password.is_empty() {
+                cfg.link.password = password.to_string();
+            }
+        }
+        if let Some(port) = v.get("port").and_then(|p| p.as_u64()) {
+            if (1..=65535).contains(&port) {
+                cfg.link.port = port as u16;
+            }
         }
     }
     if let Some(v) = patch.get("proactive") {
