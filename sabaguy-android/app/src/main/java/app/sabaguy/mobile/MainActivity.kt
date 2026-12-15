@@ -13,6 +13,8 @@ import android.view.ViewGroup
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -97,7 +99,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(8))
         }
         val subtitle = TextView(this).apply {
-            text = "Connect to your PC over your network."
+            text = "Enter your PC's address and port. On the PC, enable Settings → Mobile link first."
             textSize = 14f
             setPadding(0, 0, 0, dp(24))
         }
@@ -150,7 +152,15 @@ class MainActivity : AppCompatActivity() {
             allowContentAccess = true
             setSupportZoom(false)
         }
-        webView.webViewClient = WebViewClient()
+        webView.webViewClient = object : WebViewClient() {
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                showLoadError(error.description?.toString() ?: "connection failed")
+            }
+        }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 // Grant camera + mic to the call screen (processing stays on the PC).
@@ -190,6 +200,34 @@ class MainActivity : AppCompatActivity() {
         } else {
             super.onBackPressed()
         }
+    }
+
+    private fun showLoadError(message: String) {
+        container.removeAllViews()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            val pad = dp(24)
+            setPadding(pad, pad, pad, pad)
+        }
+        val title = TextView(this).apply {
+            text = "Can't reach the PC"
+            textSize = 20f
+            setPadding(0, 0, 0, dp(8))
+        }
+        val detail = TextView(this).apply {
+            text = "$message\n\nCheck that the PC is on, that Settings → Mobile link is enabled, and that this phone is on the same network."
+            textSize = 14f
+            setPadding(0, 0, 0, dp(16))
+        }
+        val retry = Button(this).apply {
+            text = "Try again"
+            setOnClickListener { showSetup() }
+        }
+        layout.addView(title)
+        layout.addView(detail)
+        layout.addView(retry)
+        container.addView(layout)
     }
 
     override fun onDestroy() {
